@@ -707,6 +707,10 @@ fn write_search_ranges(o: &mut String, bundle: &Bundle) {
         o,
         "# superseded = [\"<変更の印。変更先の日付の部分は {{date}}>\"]"
     );
+    let _ = writeln!(
+        o,
+        "# chain_max  = 8   # 変更の印の行のリンクから変更先をたどる段数の上限"
+    );
 }
 
 #[cfg(test)]

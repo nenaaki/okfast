@@ -156,7 +156,7 @@ notes/meeting.md:6-7［2026-04-01｜§議題］
 - `--path <glob>` で、検索するページを絞れます（複数可）。`exclude` に当たるページでも、`--path` で明示すれば含めます
 - 抜粋は点の高い当たった行 2 行です。範囲は Read の `offset` = 開始行、`limit` = 終了行 - 開始行 + 1 で読みます
 - **範囲の本文**: `--body N` で、必ず読む範囲と関連度の上位 N 範囲の本文を、範囲の見出しの行のあとに `行番号: 本文` で返します（抜粋の代わり。節の一部なら、その部分だけ）。返した範囲は Read しなくて済みます。合計は `--body-lines`（既定 400 行）まで。上限を超えた範囲から下は今までどおり抜粋だけにし、`（本文は --body-lines の上限を超えるため出さない。Read で読む）` と示します
-- **時系列の一覧**: 返した範囲（必ず読む範囲・上位・新しい記録）の中の、日付の取れる行のうち検索語に当たった行（`hits_only`）を日付の新しい順に並べ、`## 時系列` の下に `日付｜パス:行｜種類｜本文の抜粋` で出します。行の種類（決定・結論など）と「後の記録で変更された」の印は、`[search.timeline]` にパターンで宣言します（okfast は行の意味を知らない）。変更の印のある行には `｜→ 2026-11-20 に変更（パス:行）` を付け、同じ集まりの中にその日付の同じ種類の行があれば指します。日付の取り方は `date_sources` と同じで、範囲の外の行は入れません。種類も変更の印も宣言しなければ出しません
+- **時系列の一覧**: 返した範囲（必ず読む範囲・上位・新しい記録）の中の、日付の取れる行のうち検索語に当たった行（`hits_only`）を日付の新しい順に並べ、`## 時系列` の下に `日付｜パス:行｜種類｜本文の抜粋` で出します。行の種類（決定・結論など）と「後の記録で変更された」の印は、`[search.timeline]` にパターンで宣言します（okfast は行の意味を知らない）。変更の印のある行は、**印の行のリンクをたどって最新の行を探し**、`｜→ 2026-11-20 に変更（パス:行）→ …｜最新: パス:行（日付）「抜粋」` を付けます（たどった先は範囲の外でもよい。たどれなければ `｜最新は不明（理由）`）。リンクがなければ、同じページと返した範囲の中から変更先の日付の行を探します。日付の取り方は `date_sources` と同じで、範囲の外の行は入れません。種類も変更の印も宣言しなければ出しません
 - 終了コードは、範囲ありが 0、なしが 1、エラーが 2 です
 
 設定の書き方は [docs/config.md](docs/config.md) の `[search.sections]`・`[search.recent]`・`[search.must_read]`・`[search.timeline]` にあります。
@@ -174,13 +174,18 @@ notes/meeting.md:6-7［2026-04-01｜§議題］
             "body":[{"line":10,"text":"## 価格"},{"line":11,"text":"価格は次のとおり。"}],"body_over_limit":false}],
  "rest":[{"rel":"notes/a.md","from":3,"to":9,"score":0.5,"date":null}],
  "timeline":[{"date":"2026-03-02","rel":"notes/widget.md","line":14,"kind":"decision","superseded":false,
-              "superseded_by":null,"text":"| 2026-03-02 | 【決定】価格を改定 |"}]}
+              "superseded_by":null,"chain":[],"chain_end":null,"latest":null,"text":"| 2026-03-02 | 【決定】価格を改定 |"},
+             {"date":"2026-01-10","rel":"notes/widget.md","line":12,"kind":null,"superseded":true,
+              "superseded_by":{"date":"2026-03-02","rel":"notes/widget.md","line":14},
+              "chain":[{"date":"2026-03-02","rel":"notes/widget.md","line":14}],"chain_end":"latest",
+              "latest":{"date":"2026-03-02","rel":"notes/widget.md","line":14,"kind":"decision","text":"| 2026-03-02 | 【決定】価格を改定 |"},
+              "text":"| 2026-01-10 | 【決定・3/2に変更】価格は据え置き（→ [3/2](widget.md)） |"}]}
 ```
 
 - `ranges` は出す範囲を、必ず読む範囲（`must`）→ 上位 → 新しい記録（`recent`）の順に並べます。`rest` は出さなかった範囲（順位順）
 - `section` は節全体の行、`partial` は節の一部を切り出したか、`meta` は `show_keys` の値です。`hits` は範囲の中の当たった行すべて（1 行 300 文字まで）
 - `body` は `--body` で返した範囲の本文（行番号つき。1 行 2000 文字まで）、返さなかった範囲では `null`。`body_over_limit` は、本文を求めたが `--body-lines` の上限を超えたので返さなかったか
-- `timeline` は時系列の一覧（日付の新しい順）。`kind` は種類の名前（なければ `null`）、`superseded` は変更の印があるか、`superseded_by` は印の中身 `{date, rel, line}`（変更先の日付と、それを指す行。分からなければ `null`）
+- `timeline` は時系列の一覧（日付の新しい順）。`kind` は種類の名前（なければ `null`）、`superseded` は変更の印があるか、`superseded_by` は印の中身 `{date, rel, line}`（変更先の日付と、直接の変更先の行。分からなければ `null`）。`chain` はたどった変更先 `[{date, rel, line}]`（印の行の次から順に。行が決まらなければ `line` が `null`、リンク切れなら `rel` はリンク先のパス）、`chain_end` は止まった理由（`latest`・`no_link`・`not_found`・`broken_link`・`cycle`・`max`。印がなければ `null`）、`latest` は最新の行 `{date, rel, line, kind, text}`（`chain_end` が `latest` のときだけ）
 - `headings` は節の見出しの階層（いちばん上から）、`heading` はその最後の見出しです。`topic` はページの主題の度合い `share`（0〜1）、`boosted` は辞書の boost のリンク先か。`topics` は主題のページを `share` の高い順に並べたもの、`paths` は `--path` の glob です
 
 ### 常駐プロセス

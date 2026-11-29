@@ -7,13 +7,30 @@
 //! - 行の種類と変更の印は、設定の `[search.timeline]` のパターン（部分一致）で決める。okfast は行の意味を
 //!   知らない
 //! - 既定（`hits_only`）では、検索語に当たった行と変更の印のある行だけを出す（節を丸ごと返した範囲で、
-//!   問いと関係ない日付つきの行が一覧を埋めないように）。変更先はすべての日付つきの行から探す
+//!   問いと関係ない日付つきの行が一覧を埋めないように）
 //! - 並びは日付の新しい順（同じ日付ならパス・行の順）
+//!
+//! 変更の印のある行は、変更先をたどって最新の結論を探す（[`Superseded::chain`]）。
+//!
+//! - 印の行にページへのリンクがあれば、リンク先のページの中から変更先の行を選ぶ。リンクが複数あれば
+//!   後ろのリンクから順に見て、変更先の日付の行が見つかったものを使う（出典の列のリンクを変更先と
+//!   取り違えないため）。どのリンク先にも見つからなければ、最後のリンクのページだけを指す
+//! - リンクがなければ、印の行と同じページ、返した範囲の日付の取れる行の順に探す
+//! - ページの中の行は、変更先の日付の行のうち、印の行と同じ種類の行（印の行に種類がなければ、種類の
+//!   付いた行。変更の印のある行も含める）を先に、その中で印の行と中身の似ている行（文字の 2-gram の重なり）を選ぶ（見出し・空行・
+//!   表の区切り・脚注の定義は選ばない）。会議の記録のように全行が同じ日付のページでも、同じ論点の行を
+//!   選べるようにするため
+//! - 変更先の行にも印があれば同じようにたどる。印のない行に着いたら、それが最新。たどれない・輪になる・
+//!   `chain_max` 段に達したら止める
+//! - たどった先の行は範囲の外でもよい（その 1 行を指すだけで、範囲の外の本文は返さない）
 
+use crate::bundle::{self, Bundle, Page};
 use crate::config::{SearchConfig, TimelineConfig};
-use crate::dates::{self, Date};
-use crate::markdown::footnote_def;
-use crate::ranges::Range;
+use crate::dates::{self, Date, DateSource};
+use crate::markdown::{footnote_def, link_targets};
+use crate::ranges::RangeResult;
+use crate::sections::heading_of;
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// 変更の印のパターンで、変更先の日付を表す部分。
@@ -41,12 +58,85 @@ pub struct Entry<'a> {
 pub struct Superseded<'a> {
     /// 変更先の日付（印に `{date}` がない・読めないときは `None`）。
     pub date: Option<Date>,
-    /// 同じ範囲の集まりの中の、変更先の日付の同じ種類の行（パス, 行番号）。
-    pub target: Option<(&'a str, usize)>,
+    /// たどった変更先（印の行の次から順に）。最初のものが直接の変更先。
+    pub chain: Vec<Step<'a>>,
+    /// たどるのを止めた理由。
+    pub end: ChainEnd,
+}
+
+impl Superseded<'_> {
+    /// 最新の行（印のない行に着いたときだけ）。
+    pub fn latest(&self) -> Option<&Step<'_>> {
+        if self.end == ChainEnd::Latest {
+            self.chain.last()
+        } else {
+            None
+        }
+    }
+}
+
+/// 変更の連鎖の 1 段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step<'a> {
+    /// この段を探した変更先の日付（前の行の印の `{date}`。読めなければ `None`）。
+    pub date: Option<Date>,
+    /// ページの相対パス（リンク切れなら、リンク先のパス）。
+    pub rel: Cow<'a, str>,
+    /// 行（ページの中で行が決まらなければ `None`）。
+    pub line: Option<Line<'a>>,
+}
+
+/// 連鎖でたどった行。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Line<'a> {
+    /// ファイル上の行番号（1 始まり）。
+    pub line: usize,
+    /// 行の日付。
+    pub date: Date,
+    /// 行の種類。
+    pub kind: Option<&'a str>,
+    /// 行の内容。
+    pub text: &'a str,
+}
+
+/// 変更の連鎖をたどるのを止めた理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainEnd {
+    /// 印のない行に着いた（最後の段が最新）。
+    Latest,
+    /// 変更先へのリンクがなく、同じページ・返した範囲にも変更先の日付の行がない。
+    NoLink,
+    /// リンク先のページに、変更先の日付の行がない（変更先の日付が読めないときも）。
+    NotFound,
+    /// リンク先のページがない。
+    BrokenLink,
+    /// 前にたどった行に戻った。
+    Cycle,
+    /// `chain_max` 段たどっても、まだ印がある。
+    Max,
+}
+
+impl ChainEnd {
+    /// JSON に出す名前。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChainEnd::Latest => "latest",
+            ChainEnd::NoLink => "no_link",
+            ChainEnd::NotFound => "not_found",
+            ChainEnd::BrokenLink => "broken_link",
+            ChainEnd::Cycle => "cycle",
+            ChainEnd::Max => "max",
+        }
+    }
 }
 
 /// 時系列の一覧（日付の新しい順。`max` 行まで）。日付の取り方が設定にないか、`max` が 0 なら空。
-pub fn timeline<'a>(ranges: &[Range<'a>], cfg: &'a SearchConfig, max: usize) -> Vec<Entry<'a>> {
+pub fn timeline<'a>(
+    r: &RangeResult<'a>,
+    bundle: &'a Bundle,
+    cfg: &'a SearchConfig,
+    max: usize,
+) -> Vec<Entry<'a>> {
     let tl = &cfg.timeline;
     let sources = cfg.recent.sources();
     if sources.is_empty() || max == 0 || !tl.is_declared() {
@@ -54,11 +144,12 @@ pub fn timeline<'a>(ranges: &[Range<'a>], cfg: &'a SearchConfig, max: usize) -> 
     }
     let mut seen: HashSet<(&str, usize)> = HashSet::new();
     let mut all: Vec<Entry<'a>> = Vec::new();
-    let hits: HashSet<(&str, usize)> = ranges
+    let hits: HashSet<(&str, usize)> = r
+        .ranges
         .iter()
         .flat_map(|rg| rg.hits.iter().map(move |h| (rg.rel, h.line)))
         .collect();
-    for rg in ranges {
+    for rg in &r.ranges {
         let page = rg.page;
         let line_dates = dates::cached_line_dates(page, &sources, &cfg.recent.table_columns);
         let base = dates::generated_at(page);
@@ -66,7 +157,7 @@ pub fn timeline<'a>(ranges: &[Range<'a>], cfg: &'a SearchConfig, max: usize) -> 
             let Some(date) = line_dates[line - page.body_line()] else {
                 continue;
             };
-            if text.trim().is_empty() || footnote_def(text).is_some() || is_delimiter_row(text) {
+            if !is_entry_line(text) {
                 continue;
             }
             if !seen.insert((rg.rel, line)) {
@@ -77,31 +168,22 @@ pub fn timeline<'a>(ranges: &[Range<'a>], cfg: &'a SearchConfig, max: usize) -> 
                 rel: rg.rel,
                 line,
                 kind: kind_of(tl, text),
-                superseded: superseded_of(tl, text, base),
+                superseded: superseded_of(tl, text, base.or(Some(date))),
                 text,
             });
         }
     }
-    // 変更先: 同じ集まりの中の、その日付の同じ種類の行（種類のない行なら、種類の付いた行）
-    let targets: Vec<Option<(&'a str, usize)>> = all
+    // 変更先を探す集まり: 返した範囲の日付の取れる行すべて（一覧に出さない行も）
+    let mut pool: Vec<Cand<'a>> = all
         .iter()
-        .map(|e| {
-            let d = e.superseded.as_ref()?.date?;
-            all.iter()
-                .filter(|x| x.date == d && x.superseded.is_none())
-                .filter(|x| match e.kind {
-                    Some(k) => x.kind == Some(k),
-                    None => x.kind.is_some(),
-                })
-                .min_by(|a, b| a.rel.cmp(b.rel).then(a.line.cmp(&b.line)))
-                .map(|x| (x.rel, x.line))
+        .map(|e| Cand {
+            rel: e.rel,
+            line: e.line,
+            date: e.date,
+            text: e.text,
         })
         .collect();
-    for (e, t) in all.iter_mut().zip(targets) {
-        if let Some(s) = e.superseded.as_mut() {
-            s.target = t;
-        }
-    }
+    pool.sort_by(|a, b| a.rel.cmp(b.rel).then(a.line.cmp(&b.line)));
     if tl.kinds_only {
         all.retain(|e| e.kind.is_some() || e.superseded.is_some());
     }
@@ -115,7 +197,269 @@ pub fn timeline<'a>(ranges: &[Range<'a>], cfg: &'a SearchConfig, max: usize) -> 
             .then(a.line.cmp(&b.line))
     });
     all.truncate(max);
+
+    if all.iter().any(|e| e.superseded.is_some()) {
+        let rs = Resolver {
+            bundle,
+            tl,
+            sources: &sources,
+            table_columns: &cfg.recent.table_columns,
+            pool: &pool,
+        };
+        for e in &mut all {
+            let Some(date) = e.superseded.as_ref().map(|s| s.date) else {
+                continue;
+            };
+            let (chain, end) = rs.chain(e.rel, e.line, e.text, e.kind, date);
+            if let Some(s) = e.superseded.as_mut() {
+                s.chain = chain;
+                s.end = end;
+            }
+        }
+    }
     all
+}
+
+/// 一覧に出せる行か（空行・表の区切りの行・脚注の定義を除く）。
+fn is_entry_line(text: &str) -> bool {
+    !(text.trim().is_empty() || footnote_def(text).is_some() || is_delimiter_row(text))
+}
+
+/// 変更先の候補の行。
+#[derive(Debug, Clone, Copy)]
+struct Cand<'a> {
+    rel: &'a str,
+    line: usize,
+    date: Date,
+    text: &'a str,
+}
+
+/// 次の段の探した結果。
+enum Next<'a> {
+    /// 行が決まった。
+    Found(Cand<'a>),
+    /// リンク先のページはあるが、行が決まらない。
+    PageOnly(&'a str),
+    /// リンク先のページがない。
+    Broken(String),
+    /// リンクがなく、同じページ・返した範囲にも行がない。
+    None,
+}
+
+/// 変更の連鎖をたどるもの。
+struct Resolver<'a, 'p> {
+    bundle: &'a Bundle,
+    tl: &'a TimelineConfig,
+    sources: &'p [DateSource],
+    table_columns: &'a [String],
+    /// 返した範囲の日付の取れる行（パス・行の順）。
+    pool: &'p [Cand<'a>],
+}
+
+impl<'a> Resolver<'a, '_> {
+    /// 印の行（`rel`:`line`）から、変更先を印のない行に着くまでたどる。
+    fn chain(
+        &self,
+        rel: &'a str,
+        line: usize,
+        text: &'a str,
+        kind: Option<&'a str>,
+        date: Option<Date>,
+    ) -> (Vec<Step<'a>>, ChainEnd) {
+        let mut steps: Vec<Step<'a>> = Vec::new();
+        let mut seen: HashSet<(&str, usize)> = HashSet::from([(rel, line)]);
+        let (mut rel, mut line, mut text, mut kind, mut date) = (rel, line, text, kind, date);
+        loop {
+            match self.next(rel, line, text, kind, date) {
+                Next::None => return (steps, ChainEnd::NoLink),
+                Next::PageOnly(r) => {
+                    steps.push(Step {
+                        date,
+                        rel: Cow::Borrowed(r),
+                        line: None,
+                    });
+                    return (steps, ChainEnd::NotFound);
+                }
+                Next::Broken(path) => {
+                    steps.push(Step {
+                        date,
+                        rel: Cow::Owned(path),
+                        line: None,
+                    });
+                    return (steps, ChainEnd::BrokenLink);
+                }
+                Next::Found(c) => {
+                    if !seen.insert((c.rel, c.line)) {
+                        return (steps, ChainEnd::Cycle);
+                    }
+                    let k = kind_of(self.tl, c.text);
+                    let base = self.bundle.page(c.rel).and_then(dates::generated_at);
+                    let mark = superseded_of(self.tl, c.text, base.or(Some(c.date)));
+                    steps.push(Step {
+                        date,
+                        rel: Cow::Borrowed(c.rel),
+                        line: Some(Line {
+                            line: c.line,
+                            date: c.date,
+                            kind: k,
+                            text: c.text,
+                        }),
+                    });
+                    let Some(m) = mark else {
+                        return (steps, ChainEnd::Latest);
+                    };
+                    if steps.len() >= self.tl.chain_max {
+                        return (steps, ChainEnd::Max);
+                    }
+                    (rel, line, text, kind, date) = (c.rel, c.line, c.text, k, m.date);
+                }
+            }
+        }
+    }
+
+    /// 印の行の直接の変更先。
+    fn next(
+        &self,
+        rel: &'a str,
+        line: usize,
+        text: &str,
+        kind: Option<&str>,
+        date: Option<Date>,
+    ) -> Next<'a> {
+        let from = (rel, line);
+        let origin = grams(text);
+        let links: Vec<String> = link_targets(text, rel)
+            .into_iter()
+            .filter(|l| bundle::is_page_path(l))
+            .collect();
+        if !links.is_empty() {
+            let (mut page_only, mut broken) = (None, None);
+            for l in links.iter().rev() {
+                let Some(p) = self.bundle.page(l) else {
+                    broken.get_or_insert_with(|| l.clone());
+                    continue;
+                };
+                if let Some(d) = date {
+                    if let Some(c) = self.pick(self.page_cands(p), d, kind, from, &origin) {
+                        return Next::Found(c);
+                    }
+                }
+                page_only.get_or_insert(p.rel.as_str());
+            }
+            return match (page_only, broken) {
+                (Some(r), _) => Next::PageOnly(r),
+                (None, Some(b)) => Next::Broken(b),
+                (None, None) => Next::None,
+            };
+        }
+        let Some(d) = date else {
+            return Next::None;
+        };
+        if let Some(p) = self.bundle.page(rel) {
+            if let Some(c) = self.pick(self.page_cands(p), d, kind, from, &origin) {
+                return Next::Found(c);
+            }
+        }
+        self.pick(self.pool.iter().copied(), d, kind, from, &origin)
+            .map_or(Next::None, Next::Found)
+    }
+
+    /// ページの日付の取れる行（行の順）。
+    fn page_cands(&self, page: &'a Page) -> impl Iterator<Item = Cand<'a>> + use<'a> {
+        let dates = dates::cached_line_dates(page, self.sources, self.table_columns);
+        let ix = page.text_index();
+        let body = page.body();
+        let first = page.body_line();
+        (0..ix.lines()).filter_map(move |i| {
+            Some(Cand {
+                rel: page.rel.as_str(),
+                line: first + i,
+                date: dates[i]?,
+                text: ix.line(body, i),
+            })
+        })
+    }
+
+    /// 候補の中から、日付が `date` の行を選ぶ。印の行と同じ種類の行（印の行に種類がなければ、種類の付いた
+    /// 行。変更の印のある行も含める）を先に、その中で印の行と中身の似ている行（文字の 2-gram の Dice 係数）を選ぶ。同じなら前の行。
+    /// `from`（印の行そのもの）・見出し・空行などは選ばない。
+    fn pick(
+        &self,
+        cands: impl Iterator<Item = Cand<'a>>,
+        date: Date,
+        kind: Option<&str>,
+        from: (&str, usize),
+        origin: &[u64],
+    ) -> Option<Cand<'a>> {
+        // 同じ種類の行があれば、中身を比べるのはその中だけ（会議の記録は全行が同じ日付で、行が多い）
+        let mut found: Vec<(bool, Cand<'a>)> = Vec::new();
+        for c in cands {
+            if c.date != date
+                || (c.rel, c.line) == from
+                || !is_entry_line(c.text)
+                || heading_of(c.text).is_some()
+            {
+                continue;
+            }
+            // 変更の印のある行は、種類の付いた行と同じに扱う（連鎖の途中の行）
+            let k = kind_of(self.tl, c.text);
+            let same_kind = match kind {
+                Some(want) => k == Some(want),
+                None => k.is_some(),
+            } || superseded_of(self.tl, c.text, None).is_some();
+            found.push((same_kind, c));
+        }
+        let any_kind = found.iter().any(|x| x.0);
+        let mut best: Option<(f64, Cand<'a>)> = None;
+        for (same_kind, c) in found {
+            if any_kind && !same_kind {
+                continue;
+            }
+            let s = dice(origin, &grams(c.text));
+            if best.as_ref().is_none_or(|(b, _)| s > *b) {
+                best = Some((s, c));
+            }
+        }
+        best.map(|x| x.1)
+    }
+}
+
+/// 2 つの 2-gram の並び（昇順・重複なし）の Dice 係数（どちらかが空なら 0）。
+fn dice(a: &[u64], b: &[u64]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (mut i, mut j, mut inter) = (0, 0, 0usize);
+    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+        match x.cmp(y) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    2.0 * inter as f64 / (a.len() + b.len()) as f64
+}
+
+/// 行の中身の文字の 2-gram（正規化し、リンクの行き先・脚注の参照・空白と記号を除く）。2 文字を 1 つの
+/// `u64` にまとめ、昇順・重複なしで返す。
+fn grams(text: &str) -> Vec<u64> {
+    let t = crate::markdown::strip_footnotes(&crate::markdown::strip_link_targets(text));
+    let f = crate::normalize::fold(&t);
+    let mut prev: Option<char> = None;
+    let mut out = Vec::with_capacity(f.len() / 2);
+    for c in f.chars().filter(|c| c.is_alphanumeric()) {
+        if let Some(p) = prev {
+            out.push((u64::from(p) << 32) | u64::from(c));
+        }
+        prev = Some(c);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// 行の種類（先に書いたものから）。
@@ -132,13 +476,18 @@ fn superseded_of<'a>(
     text: &str,
     base: Option<Date>,
 ) -> Option<Superseded<'a>> {
-    tl.superseded
-        .iter()
-        .find_map(|p| read_mark(p, text, base).map(|date| Superseded { date, target: None }))
+    tl.superseded.iter().find_map(|p| {
+        read_mark(p, text, base).map(|date| Superseded {
+            date,
+            chain: Vec::new(),
+            end: ChainEnd::NoLink,
+        })
+    })
 }
 
 /// 行に変更の印のパターン `pattern` があれば、`Some(変更先の日付)` を返す（日付は `{date}` の部分が日付で
-/// 始まるときだけ読む。年のない日付は `base`、つまりページの `generated.at` の年。読めなければ `Some(None)`）。
+/// 始まるときだけ読む。年のない日付は `base` の年。時系列の一覧では、ページの `generated.at`、それがなければ
+/// その行の日付。読めなければ `Some(None)`）。
 /// 印の部分が何度も出てくる行では、日付の読めるものを使う。
 pub fn read_mark(pattern: &str, text: &str, base: Option<Date>) -> Option<Option<Date>> {
     let Some((pre, post)) = pattern.split_once(DATE_SLOT) else {
