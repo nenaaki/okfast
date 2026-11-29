@@ -724,6 +724,12 @@ fn check_search_ranges(bundle: &Bundle, config: &Config, report: &mut Report) ->
         if tl.max == 0 {
             s.info("max = 0 なので、--timeline を指定しない限り一覧は出ない");
         }
+        if tl.chain_max != 8 {
+            s.info(format!(
+                "chain_max = {}: 変更の印の行から変更先を {} 段までたどる",
+                tl.chain_max, tl.chain_max
+            ));
+        }
         match (tl.kinds_only, tl.hits_only) {
             (true, true) => {}
             (true, false) => s.info("hits_only = false: 語に当たっていない行も、種類があれば一覧に出す"),
@@ -763,10 +769,27 @@ fn check_search_ranges(bundle: &Bundle, config: &Config, report: &mut Report) ->
         }
         for pat in &tl.superseded {
             let (n, ex) = count(&|_, t: &str| crate::timeline::read_mark(pat, t, None).is_some());
-            let (unread, ex_unread) = count(&|p, t: &str| {
-                pat.contains(crate::timeline::DATE_SLOT)
-                    && crate::timeline::read_mark(pat, t, dates::generated_at(p)) == Some(None)
-            });
+            // 年のない日付は generated.at の年、それがなければ行の日付の年で読む（search と同じ）
+            let (mut unread, mut ex_unread) = (0usize, None);
+            if pat.contains(crate::timeline::DATE_SLOT) {
+                let sources = recent.sources();
+                for p in &bundle.pages {
+                    let line_dates = (!sources.is_empty())
+                        .then(|| dates::cached_line_dates(p, &sources, &recent.table_columns));
+                    let base = dates::generated_at(p);
+                    for (line, t) in p.body_lines() {
+                        let own = line_dates
+                            .as_ref()
+                            .and_then(|d| d.get(line - p.body_line()).copied().flatten());
+                        if crate::timeline::read_mark(pat, t, base.or(own)) == Some(None) {
+                            unread += 1;
+                            if ex_unread.is_none() {
+                                ex_unread = Some(format!("{}:{line}", p.rel));
+                            }
+                        }
+                    }
+                }
+            }
             if n == 0 {
                 s.warn(format!("superseded の「{pat}」に当たる行がない"));
                 continue;
@@ -777,8 +800,29 @@ fn check_search_ranges(bundle: &Bundle, config: &Config, report: &mut Report) ->
             ));
             if unread > 0 {
                 s.warn(format!(
-                    "superseded の「{pat}」の {{date}} の部分が日付として読めない行: {unread}（例: {}）。年のない日付はページの generated.at の年で読む",
+                    "superseded の「{pat}」の {{date}} の部分が日付として読めない行: {unread}（例: {}）。年のない日付はページの generated.at の年、それがなければ行の日付の年で読む",
                     ex_unread.unwrap_or_default()
+                ));
+            }
+            // 変更先へのリンク（search は印の行のリンクをたどって最新の行を探す）
+            let page_links = |p: &crate::bundle::Page, t: &str| -> Vec<String> {
+                crate::markdown::link_targets(t, &p.rel)
+                    .into_iter()
+                    .filter(|l| crate::bundle::is_page_path(l))
+                    .collect()
+            };
+            let marked = |t: &str| crate::timeline::read_mark(pat, t, None).is_some();
+            let (linked, _) = count(&|p, t: &str| marked(t) && !page_links(p, t).is_empty());
+            s.info(format!(
+                "superseded の「{pat}」の行のうち、ページへのリンクがある行: {linked}/{n}（search はリンクをたどって最新の行を探す。リンクのない行は、同じページと返した範囲の中から探す）"
+            ));
+            let (broken, ex_broken) = count(&|p, t: &str| {
+                marked(t) && page_links(p, t).iter().any(|l| bundle.page(l).is_none())
+            });
+            if broken > 0 {
+                s.warn(format!(
+                    "superseded の「{pat}」の行のリンク先のページがない: {broken}（例: {}）",
+                    ex_broken.unwrap_or_default()
                 ));
             }
         }

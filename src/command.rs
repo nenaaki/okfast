@@ -741,7 +741,7 @@ fn search_ranges(
     let code = if r.ranges.is_empty() { 1 } else { 0 };
     let bodies = choose_bodies(&r.ranges, o.body, o.body_lines);
     let tl_max = o.timeline.unwrap_or(cfg.timeline.max);
-    let tl = timeline::timeline(&r.ranges, cfg, tl_max);
+    let tl = timeline::timeline(&r, cx.bundle, cfg, tl_max);
     if o.json {
         print_ranges_json(&q, &r, cfg, dict, &o.paths, (&bodies, &tl), out);
         return Ok(code);
@@ -932,7 +932,8 @@ fn choose_bodies(ranges: &[ranges::Range<'_>], top: usize, max_lines: usize) -> 
     out
 }
 
-/// 時系列の 1 行: `日付｜パス:行｜種類｜本文の抜粋`（変更の印があれば `｜→ 日付 に変更（パス:行）`）。
+/// 時系列の 1 行: `日付｜パス:行｜種類｜本文の抜粋`。変更の印があれば、たどった変更先
+/// `｜→ 日付 に変更（パス:行）→ …` と、最新の行 `｜最新: パス:行（日付）「抜粋」`（たどれなければ理由）。
 fn print_timeline_entry(e: &timeline::Entry<'_>, out: &mut impl Write) {
     let mut line = format!(
         "{}｜{}:{}｜{}｜{}",
@@ -943,12 +944,50 @@ fn print_timeline_entry(e: &timeline::Entry<'_>, out: &mut impl Write) {
         snippet(e.text.trim(), RANGE_SNIPPET)
     );
     if let Some(s) = &e.superseded {
-        match s.date {
-            Some(d) => line.push_str(&format!("｜→ {} に変更", dates::format(d))),
-            None => line.push_str("｜→ 変更あり（変更先の日付は不明）"),
+        line.push('｜');
+        let changed = |d: Option<dates::Date>| match d {
+            Some(d) => format!("→ {} に変更", dates::format(d)),
+            None => "→ 変更あり（変更先の日付は不明）".to_string(),
+        };
+        if s.chain.is_empty() {
+            line.push_str(&changed(s.date));
         }
-        if let Some((rel, l)) = s.target {
-            line.push_str(&format!("（{rel}:{l}）"));
+        for st in &s.chain {
+            line.push_str(&changed(st.date));
+            match (&st.line, s.end) {
+                (Some(l), _) => line.push_str(&format!("（{}:{}）", st.rel, l.line)),
+                (None, timeline::ChainEnd::BrokenLink) => {
+                    line.push_str(&format!("（リンク切れ: {}）", st.rel))
+                }
+                (None, _) => line.push_str(&format!("（{}）", st.rel)),
+            }
+        }
+        if let Some(st) = s.latest() {
+            if let Some(l) = &st.line {
+                line.push_str(&format!(
+                    "｜最新: {}:{}（{}）「{}」",
+                    st.rel,
+                    l.line,
+                    dates::format(l.date),
+                    snippet(l.text.trim(), LATEST_SNIPPET)
+                ));
+            }
+        } else {
+            let why = match s.end {
+                timeline::ChainEnd::NoLink => {
+                    "変更先へのリンクがなく、同じページ・返した範囲にも変更先の日付の行がない"
+                        .to_string()
+                }
+                timeline::ChainEnd::NotFound => match s.chain.last().and_then(|st| st.date) {
+                    Some(d) => format!("リンク先に {} の行がない", dates::format(d)),
+                    None => "変更先の日付が読めず、リンク先の行が決まらない".to_string(),
+                },
+                timeline::ChainEnd::BrokenLink => "リンク先のページがない".to_string(),
+                timeline::ChainEnd::Cycle => "変更の連鎖が輪になっている".to_string(),
+                timeline::ChainEnd::Max => format!("{} 段たどっても印が続く", s.chain.len()),
+                timeline::ChainEnd::Latest => String::new(),
+            };
+            line.push_str(&format!("｜最新は不明（{why}）"));
         }
     }
     let _ = writeln!(out, "{line}");
@@ -985,6 +1024,8 @@ const BODY_COLUMNS: usize = 2000;
 const RANGE_EXCERPT: usize = 2;
 /// 範囲の抜粋の 1 行の文字数。
 const RANGE_SNIPPET: usize = 160;
+/// 時系列の一覧の、最新の行の抜粋の文字数。
+const LATEST_SNIPPET: usize = 80;
 
 /// 1 つの範囲: `パス:開始行-終了行［注記］` と、点の高い当たった行（行の順）。
 fn print_range(
@@ -1072,6 +1113,17 @@ fn print_ranges_json(
         kind: Option<&'a str>,
         superseded: bool,
         superseded_by: Option<JTarget<'a>>,
+        chain: Vec<JTarget<'a>>,
+        chain_end: Option<&'static str>,
+        latest: Option<JLatest<'a>>,
+        text: std::borrow::Cow<'a, str>,
+    }
+    #[derive(Serialize)]
+    struct JLatest<'a> {
+        date: String,
+        rel: &'a str,
+        line: usize,
+        kind: Option<&'a str>,
         text: std::borrow::Cow<'a, str>,
     }
     #[derive(Serialize)]
@@ -1252,10 +1304,39 @@ fn print_ranges_json(
                 line: e.line,
                 kind: e.kind,
                 superseded: e.superseded.is_some(),
-                superseded_by: e.superseded.as_ref().map(|s| JTarget {
-                    date: s.date.map(dates::format),
-                    rel: s.target.map(|t| t.0),
-                    line: s.target.map(|t| t.1),
+                superseded_by: e.superseded.as_ref().map(|s| match s.chain.first() {
+                    Some(st) => JTarget {
+                        date: s.date.map(dates::format),
+                        rel: Some(&st.rel),
+                        line: st.line.map(|l| l.line),
+                    },
+                    None => JTarget {
+                        date: s.date.map(dates::format),
+                        rel: None,
+                        line: None,
+                    },
+                }),
+                chain: e.superseded.as_ref().map_or_else(Vec::new, |s| {
+                    s.chain
+                        .iter()
+                        .map(|st| JTarget {
+                            date: st.date.map(dates::format),
+                            rel: Some(&st.rel),
+                            line: st.line.map(|l| l.line),
+                        })
+                        .collect()
+                }),
+                chain_end: e.superseded.as_ref().map(|s| s.end.as_str()),
+                latest: e.superseded.as_ref().and_then(|s| {
+                    let st = s.latest()?;
+                    let l = st.line?;
+                    Some(JLatest {
+                        date: dates::format(l.date),
+                        rel: &st.rel,
+                        line: l.line,
+                        kind: l.kind,
+                        text: clip(l.text, GrepOptions::MAX_COLUMNS),
+                    })
                 }),
                 text: clip(e.text, GrepOptions::MAX_COLUMNS),
             })

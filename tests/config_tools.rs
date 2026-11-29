@@ -267,6 +267,7 @@ fn reference_documents_every_key() {
         "`superseded`",
         "`kinds_only`",
         "`hits_only`",
+        "`chain_max`",
         "`max`",
         "{date}",
         "config check",
@@ -330,7 +331,7 @@ pages    = [{ path = "log.md" }]
     // 時系列の一覧: パターンに当たる行の数と例、読めない変更の印
     std::fs::write(
         root.join("records.md"),
-        "---\ntype: Note\n---\n| 日付 | 内容 |\n|---|---|\n| 2026-10-01 | 【結論・11/20に変更】据え置き |\n| 2026-11-20 | 【結論】値上げ |\n",
+        "---\ntype: Note\n---\n| 日付 | 内容 |\n|---|---|\n| 2026-10-01 | 【結論・11/20に変更】据え置き |\n| 2026-11-20 | 【結論】値上げ |\n| 2026-10-02 | 【結論・2026-11-21に変更】色（→ [x](/gone.md)） |\n",
     )
     .unwrap();
     let bundle = Bundle::load(&root).unwrap();
@@ -363,6 +364,19 @@ superseded = ["【結論・{date}に変更】", "（廃止）"]
     assert!(
         all.contains("kinds の conclusion（「【結論】」）に当たる行: 1（例: records.md:7）"),
         "{all}"
+    );
+    // 変更先へのリンクの数と、リンク切れ
+    assert!(
+        all.contains(
+            "superseded の「【結論・{date}に変更】」の行のうち、ページへのリンクがある行: 1/2"
+        ),
+        "{all}"
+    );
+    assert!(
+        w.contains(
+            "superseded の「【結論・{date}に変更】」の行のリンク先のページがない: 1（例: records.md:8）"
+        ),
+        "{w}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }

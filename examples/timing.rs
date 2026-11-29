@@ -56,6 +56,10 @@ fn main() {
     let (ranges_t, rr) = best(5, || {
         search_ranges(&bundle, &dict, &q, &cfg.search, &ropt).unwrap()
     });
+    let (timeline_t, tl) = best(5, || {
+        okfast::timeline::timeline(&rr, &bundle, &cfg.search, cfg.search.timeline.max)
+    });
+    let marked = tl.iter().filter(|e| e.superseded.is_some()).count();
     let index_bytes: usize = bundle
         .pages
         .iter()
@@ -81,5 +85,9 @@ fn main() {
         index_bytes as f64 / 1e6
     );
     println!("search_ranges ({} ranges)  {ranges_t:?}", rr.total_ranges());
+    println!(
+        "timeline ({} rows, {marked} superseded)  {timeline_t:?}",
+        tl.len()
+    );
     let _ = std::fs::remove_dir_all(&cache_dir);
 }

@@ -923,8 +923,20 @@ fn timeline_lists_dated_lines_of_returned_ranges() {
         tl[1]["superseded_by"],
         serde_json::json!({"date": "2026-11-20", "rel": "records.md", "line": 10})
     );
+    assert_eq!(
+        tl[1]["chain"],
+        serde_json::json!([{"date": "2026-11-20", "rel": "records.md", "line": 10}])
+    );
+    assert_eq!(tl[1]["chain_end"], "latest");
+    assert_eq!(
+        tl[1]["latest"],
+        serde_json::json!({"date": "2026-11-20", "rel": "records.md", "line": 10, "kind": "conclusion", "text": "| 11/20 | 【結論】5% 上げる |"})
+    );
     assert_eq!(tl[0]["superseded"], false);
     assert_eq!(tl[0]["superseded_by"], Value::Null);
+    assert_eq!(tl[0]["chain"], serde_json::json!([]));
+    assert_eq!(tl[0]["chain_end"], Value::Null);
+    assert_eq!(tl[0]["latest"], Value::Null);
 
     let (_, text) = run(&root, TIMELINE_CFG, &["価格"], opts.clone());
     assert!(
@@ -935,7 +947,7 @@ fn timeline_lists_dated_lines_of_returned_ranges() {
     );
     assert!(
         text.contains(
-            "2026-10-01｜records.md:8｜-｜| 10/1 | 【結論・11/20に変更】据え置き |｜→ 2026-11-20 に変更（records.md:10）\n"
+            "2026-10-01｜records.md:8｜-｜| 10/1 | 【結論・11/20に変更】据え置き |｜→ 2026-11-20 に変更（records.md:10）｜最新: records.md:10（2026-11-20）「| 11/20 | 【結論】5% 上げる |」\n"
         ),
         "{text}"
     );
@@ -1047,4 +1059,179 @@ fn timeline_config_is_validated() {
         assert!(Config::parse(bad, None).is_err(), "{bad}");
     }
     assert!(Config::parse(TIMELINE_CFG, None).is_ok());
+}
+
+/// 変更の連鎖のバンドル。決定の一覧（log.md は予約名なので decisions.md）の 3/2 の結論が、リンクで
+/// 3/16 の会議、そこからさらに 4/1 の会議へ変わる。
+fn chain_bundle(name: &str) -> PathBuf {
+    bundle_dir(
+        name,
+        &[
+            (
+                "decisions.md",
+                "---
+type: Log
+generated: { by: human:someone, at: 2026-04-10T09:00:00Z }
+---
+# 決定の一覧
+| 日 | 内容 | 出典 |
+|---|---|---|
+| 3/2 | 【結論・3/16に変更】Widget Pro の価格は据え置き（→ [3/16 の結論](/meetings/0316.md)） | [3/2 の会議](/meetings/0302.md) |
+| 3/5 | 【結論・3/20に変更】Widget Pro の色は青（→ [3/20](/meetings/0320.md)） | - |
+| 3/6 | 【結論・3/9に変更】Widget Pro の箱は白 | - |
+| 3/7 | 【結論・3/8に変更】Widget Pro の重さ（→ [3/8](/meetings/0302.md)） | - |
+| 3/9 | 【結論】Widget Pro の箱は黒 | - |
+| 3/10 | 【結論・3/11に変更】Widget Pro の名前（→ [a](/meetings/loop.md)） | - |
+",
+            ),
+            (
+                "meetings/0302.md",
+                "---
+type: Meeting
+date: 2026-03-02
+---
+# 3/2 の会議
+【結論】Widget Pro の価格は据え置き
+",
+            ),
+            (
+                "meetings/0316.md",
+                "---
+type: Meeting
+date: 2026-03-16
+---
+# 3/16 の会議
+雑談
+【結論】別件の結論
+【結論・4/1に変更】Widget Pro の価格は 5% 上げる（→ [4/1](/meetings/0401.md)）
+",
+            ),
+            (
+                "meetings/0401.md",
+                "---
+type: Meeting
+date: 2026-04-01
+---
+# 4/1 の会議
+【結論】Widget Pro の価格は 3% 上げる
+",
+            ),
+            (
+                "meetings/loop.md",
+                "---
+type: Meeting
+date: 2026-03-11
+---
+# 輪
+【結論・3/10に変更】名前を戻す（→ [b](/decisions.md)）
+",
+            ),
+        ],
+    )
+}
+
+const CHAIN_CFG: &str = r#"
+[search.recent]
+date_sources = ["table_row", "frontmatter:date"]
+
+[search.timeline]
+kinds = [{ name = "conclusion", pattern = "【結論】" }]
+superseded = ["【結論・{date}に変更】"]
+"#;
+
+#[test]
+fn timeline_follows_superseded_chain() {
+    let root = chain_bundle("chain");
+    let opts = SearchOptions {
+        paths: vec!["decisions.md".into()],
+        ..SearchOptions::default()
+    };
+    let v = json(&root, CHAIN_CFG, &["Widget"], opts.clone());
+    let tl = v["timeline"].as_array().unwrap();
+    let entry = |line: u64| -> &Value {
+        tl.iter()
+            .find(|e| e["rel"] == "decisions.md" && e["line"] == line)
+            .unwrap_or_else(|| panic!("{line}: {tl:?}"))
+    };
+    // 3/2: リンクは 2 つ（変更先と出典）。後ろの出典のリンク先には 3/16 の行がないので、前のリンクを使う。
+    // 3/16 の会議では語に当たる行（印のある行）を選び、その印から 4/1 の会議へ。範囲の外の行でもよい
+    let e = entry(8);
+    assert_eq!(
+        e["chain"],
+        serde_json::json!([
+            {"date": "2026-03-16", "rel": "meetings/0316.md", "line": 8},
+            {"date": "2026-04-01", "rel": "meetings/0401.md", "line": 6},
+        ])
+    );
+    assert_eq!(
+        e["superseded_by"],
+        serde_json::json!({"date": "2026-03-16", "rel": "meetings/0316.md", "line": 8})
+    );
+    assert_eq!(e["chain_end"], "latest");
+    assert_eq!(e["latest"]["rel"], "meetings/0401.md");
+    assert_eq!(e["latest"]["text"], "【結論】Widget Pro の価格は 3% 上げる");
+    // リンク切れ
+    let e = entry(9);
+    assert_eq!(e["chain_end"], "broken_link");
+    assert_eq!(
+        e["chain"],
+        serde_json::json!([{"date": "2026-03-20", "rel": "meetings/0320.md", "line": null}])
+    );
+    assert_eq!(e["latest"], Value::Null);
+    // リンクがなければ同じページの中を日付で探す
+    let e = entry(10);
+    assert_eq!(e["chain_end"], "latest");
+    assert_eq!(e["latest"]["line"], 12);
+    // リンク先に変更先の日付の行がない
+    let e = entry(11);
+    assert_eq!(e["chain_end"], "not_found");
+    assert_eq!(
+        e["chain"],
+        serde_json::json!([{"date": "2026-03-08", "rel": "meetings/0302.md", "line": null}])
+    );
+    // 輪
+    let e = entry(13);
+    assert_eq!(e["chain_end"], "cycle");
+    assert_eq!(e["chain"].as_array().unwrap().len(), 1);
+
+    let (_, text) = run(&root, CHAIN_CFG, &["Widget"], opts.clone());
+    assert!(
+        text.contains("｜→ 2026-03-16 に変更（meetings/0316.md:8）→ 2026-04-01 に変更（meetings/0401.md:6）｜最新: meetings/0401.md:6（2026-04-01）「【結論】Widget Pro の価格は 3% 上げる」
+"),
+        "{text}"
+    );
+    assert!(
+        text.contains("→ 2026-03-20 に変更（リンク切れ: meetings/0320.md）｜最新は不明（リンク先のページがない）"),
+        "{text}"
+    );
+    assert!(
+        text.contains("→ 2026-03-08 に変更（meetings/0302.md）｜最新は不明（リンク先に 2026-03-08 の行がない）"),
+        "{text}"
+    );
+    assert!(
+        text.contains("｜最新は不明（変更の連鎖が輪になっている）"),
+        "{text}"
+    );
+
+    // 段数の上限
+    let v = json(
+        &root,
+        &format!(
+            "{CHAIN_CFG}chain_max = 1
+"
+        ),
+        &["Widget"],
+        opts,
+    );
+    let e = v["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["line"] == 8)
+        .unwrap()
+        .clone();
+    assert_eq!(e["chain_end"], "max");
+    assert_eq!(e["chain"].as_array().unwrap().len(), 1);
+    assert_eq!(e["latest"], Value::Null);
+    let _ = std::fs::remove_dir_all(&root);
 }

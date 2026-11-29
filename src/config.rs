@@ -340,6 +340,9 @@ pub struct TimelineConfig {
     /// 検索語に当たった行（と変更の印のある行）だけを一覧に出す。`false` なら返した範囲の行すべて。
     #[serde(default = "default_true")]
     pub hits_only: bool,
+    /// 変更の印の行から変更先をたどる段数の上限（1 以上）。
+    #[serde(default = "default_chain_max")]
+    pub chain_max: usize,
 }
 
 impl Default for TimelineConfig {
@@ -350,6 +353,7 @@ impl Default for TimelineConfig {
             superseded: Vec::new(),
             kinds_only: true,
             hits_only: true,
+            chain_max: default_chain_max(),
         }
     }
 }
@@ -400,6 +404,9 @@ fn default_recent_pool() -> usize {
 }
 fn default_timeline_max() -> usize {
     30
+}
+fn default_chain_max() -> usize {
+    8
 }
 fn default_k1() -> f64 {
     1.2
@@ -466,6 +473,11 @@ impl Config {
                     "[search.timeline] superseded の「{p}」は読めない（{{date}} のほかに文字が要り、{{date}} は 1 つまで）"
                 )));
             }
+        }
+        if tl.chain_max == 0 {
+            return Err(err(
+                "[search.timeline] chain_max は 1 以上（変更先をたどる段数の上限）".into(),
+            ));
         }
         let sc = &c.search.sections;
         if !(sc.k1.is_finite() && sc.k1 >= 0.0) {
