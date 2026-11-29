@@ -221,8 +221,34 @@ pub fn timeline<'a>(
 }
 
 /// 一覧に出せる行か（空行・表の区切りの行・脚注の定義を除く）。
-fn is_entry_line(text: &str) -> bool {
+pub(crate) fn is_entry_line(text: &str) -> bool {
     !(text.trim().is_empty() || footnote_def(text).is_some() || is_delimiter_row(text))
+}
+
+/// 行の変更の印の、変更先の日付（印がなければ `None`、印はあるが日付が読めなければ `Some(None)`）。
+/// 年のない日付は `base` の年で読む。
+pub fn mark_date(tl: &TimelineConfig, text: &str, base: Option<Date>) -> Option<Option<Date>> {
+    superseded_of(tl, text, base).map(|s| s.date)
+}
+
+/// 印の行（`rel`:`line`）から、変更先を印のない行に着くまでたどる（[`timeline`] と同じたどり方。ただし
+/// リンクがないときは同じページの中だけを探す）。`date` は印の変更先の日付、`kind` は印の行の種類。
+pub fn follow<'a>(
+    bundle: &'a Bundle,
+    cfg: &'a SearchConfig,
+    (rel, line, text): (&'a str, usize, &'a str),
+    kind: Option<&'a str>,
+    date: Option<Date>,
+) -> (Vec<Step<'a>>, ChainEnd) {
+    let sources = cfg.recent.sources();
+    let rs = Resolver {
+        bundle,
+        tl: &cfg.timeline,
+        sources: &sources,
+        table_columns: &cfg.recent.table_columns,
+        pool: &[],
+    };
+    rs.chain(rel, line, text, kind, date)
 }
 
 /// 変更先の候補の行。
@@ -425,7 +451,7 @@ impl<'a> Resolver<'a, '_> {
 }
 
 /// 2 つの 2-gram の並び（昇順・重複なし）の Dice 係数（どちらかが空なら 0）。
-fn dice(a: &[u64], b: &[u64]) -> f64 {
+pub(crate) fn dice(a: &[u64], b: &[u64]) -> f64 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
@@ -446,16 +472,35 @@ fn dice(a: &[u64], b: &[u64]) -> f64 {
 
 /// 行の中身の文字の 2-gram（正規化し、リンクの行き先・脚注の参照・空白と記号を除く）。2 文字を 1 つの
 /// `u64` にまとめ、昇順・重複なしで返す。
-fn grams(text: &str) -> Vec<u64> {
-    let t = crate::markdown::strip_footnotes(&crate::markdown::strip_link_targets(text));
-    let f = crate::normalize::fold(&t);
+pub(crate) fn grams(text: &str) -> Vec<u64> {
+    let t = crate::markdown::strip_link_targets(text);
+    grams_folded(&crate::normalize::fold(&t))
+}
+
+/// 正規化済み（[`crate::normalize::fold`]）の行の 2-gram（脚注の参照・空白と記号を除く）。
+pub(crate) fn grams_folded(folded: &str) -> Vec<u64> {
+    let mut out = Vec::with_capacity(folded.len() / 2);
     let mut prev: Option<char> = None;
-    let mut out = Vec::with_capacity(f.len() / 2);
-    for c in f.chars().filter(|c| c.is_alphanumeric()) {
-        if let Some(p) = prev {
-            out.push((u64::from(p) << 32) | u64::from(c));
+    let mut rest = folded;
+    loop {
+        // 脚注の参照 `[^id]` を飛ばす
+        let (head, next) = match rest.find("[^") {
+            Some(i) => match rest[i..].find(']') {
+                Some(j) => (&rest[..i], Some(&rest[i + j + 1..])),
+                None => (rest, None),
+            },
+            None => (rest, None),
+        };
+        for c in head.chars().filter(|c| c.is_alphanumeric()) {
+            if let Some(p) = prev {
+                out.push((u64::from(p) << 32) | u64::from(c));
+            }
+            prev = Some(c);
         }
-        prev = Some(c);
+        match next {
+            Some(n) => rest = n,
+            None => break,
+        }
     }
     out.sort_unstable();
     out.dedup();
@@ -463,7 +508,7 @@ fn grams(text: &str) -> Vec<u64> {
 }
 
 /// 行の種類（先に書いたものから）。
-fn kind_of<'a>(tl: &'a TimelineConfig, text: &str) -> Option<&'a str> {
+pub(crate) fn kind_of<'a>(tl: &'a TimelineConfig, text: &str) -> Option<&'a str> {
     tl.kinds
         .iter()
         .find(|k| text.contains(k.pattern.as_str()))

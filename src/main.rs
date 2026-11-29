@@ -121,6 +121,27 @@ enum Command {
         #[arg(long, value_name = "N")]
         timeline: Option<usize>,
     },
+    /// 最新の結論に追いついていない記述の候補を探す。変更の印（[search.timeline] superseded）の行ごとに、
+    /// 同じ出典を引いていて中身が似ている、印のない行を返す。判定はしない（古いままかは読んで決める）。
+    /// 変更の印から最新の行までたどれない印の行（連鎖の不備）も返す。
+    Stale {
+        /// 設定の exclude を無視してすべてのページを見る。
+        #[arg(long)]
+        all: bool,
+        /// 結果を 1 行の JSON で出す（プログラム用）。
+        #[arg(long)]
+        json: bool,
+        /// この glob に当たるページの行だけを候補にする（複数可。exclude に当たるページも含める）。
+        /// 印の行はバンドル全体から集める。
+        #[arg(long = "path", value_name = "GLOB")]
+        paths: Vec<String>,
+        /// 候補にする、印の行と似ている度合い（0〜1）の下限（省略時は設定の [stale] min_score）。
+        #[arg(long, value_name = "X")]
+        min_score: Option<String>,
+        /// 出す候補の数の上限（省略時は設定の [stale] max。0 は無制限）。
+        #[arg(short = 'n', long, value_name = "N")]
+        max: Option<usize>,
+    },
     /// 語がどう言い換えられるかを表示する。
     Aliases {
         /// 語。
@@ -271,6 +292,21 @@ fn run(cli: Cli) -> okfast::Result<ExitCode> {
         Command::Aliases { terms, json } => command::Command::Aliases {
             terms: terms.clone(),
             json: *json,
+        },
+        Command::Stale {
+            all,
+            json,
+            paths,
+            min_score,
+            max,
+        } => command::Command::Stale {
+            opts: command::StaleOptions {
+                all: *all,
+                json: *json,
+                paths: paths.clone(),
+                min_score: min_score.clone(),
+                max: *max,
+            },
         },
         Command::Search {
             terms,

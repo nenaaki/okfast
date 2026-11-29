@@ -268,6 +268,8 @@ fn reference_documents_every_key() {
         "`kinds_only`",
         "`hits_only`",
         "`chain_max`",
+        "[stale]",
+        "`min_score`",
         "`max`",
         "{date}",
         "config check",
@@ -379,4 +381,27 @@ superseded = ["【結論・{date}に変更】", "（廃止）"]
         "{w}"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn check_reports_stale_settings() {
+    let bundle = Bundle::load(&fixture()).unwrap();
+    // 既定のままなら [stale] の節は出さない
+    let cfg = Config::parse("", None).unwrap();
+    let r = check(&bundle, &cfg, Some(Path::new("okfast.toml"))).unwrap();
+    assert!(!all_messages(&r).contains("[stale]"));
+    // 変えたのに変更の印がなければ警告する
+    let cfg = Config::parse("[stale]\nmin_score = 0.1\nmax = 0\n", None).unwrap();
+    let r = check(&bundle, &cfg, Some(Path::new("okfast.toml"))).unwrap();
+    let w = warnings(&r).join("\n");
+    assert!(
+        w.contains("superseded がないので、okfast stale は候補を探さない"),
+        "{w}"
+    );
+    let all = all_messages(&r);
+    assert!(
+        all.contains("min_score = 0.1: 別の論点の行も候補に入りやすい"),
+        "{all}"
+    );
+    assert!(all.contains("max = 0: 候補をすべて出す"), "{all}");
 }
