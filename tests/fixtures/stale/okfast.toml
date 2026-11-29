@@ -1,0 +1,6 @@
+[search.recent]
+date_sources = ["table_row", "frontmatter:date", "footnote_source"]
+
+[search.timeline]
+kinds      = [{ name = "conclusion", pattern = "【結論】" }]
+superseded = ["【結論・{date}に変更】"]

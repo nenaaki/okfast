@@ -1,4 +1,4 @@
-//! `grep`・`search`・`aliases` の実行と出力。CLI と常駐プロセスで共有する。
+//! `grep`・`search`・`aliases`・`stale` の実行と出力。CLI と常駐プロセスで共有する。
 
 use crate::aliases::Dictionary;
 use crate::bundle::Bundle;
@@ -26,6 +26,11 @@ pub enum Command {
         terms: Vec<String>,
         /// 指定。
         opts: SearchOptions,
+    },
+    /// 最新の結論に追いついていない記述の候補を探す。
+    Stale {
+        /// 指定。
+        opts: StaleOptions,
     },
     /// 言い換えを表示する。
     Aliases {
@@ -154,6 +159,21 @@ impl Default for SearchOptions {
     }
 }
 
+/// stale の出し方。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StaleOptions {
+    /// exclude を無視する。
+    pub all: bool,
+    /// 結果を 1 つの JSON で出す。
+    pub json: bool,
+    /// 空でなければ、この glob に当たるページの行だけを候補にする（`exclude` に当たるページも含める）。
+    pub paths: Vec<String>,
+    /// 似ている度合いの下限（0〜1 の数の文字列。`None` は設定の `[stale] min_score`）。
+    pub min_score: Option<String>,
+    /// 出す候補の数の上限（`None` は設定の `[stale] max`。0 は無制限）。
+    pub max: Option<usize>,
+}
+
 /// コマンドを実行するための材料。
 #[derive(Debug, Clone, Copy)]
 pub struct Context<'a> {
@@ -173,6 +193,7 @@ pub fn run(cmd: &Command, cx: &Context<'_>, out: &mut impl Write) -> Result<u8> 
         Command::Aliases { terms, json } => aliases(terms, *json, cx, out),
         Command::Grep { terms, opts } => grep(terms, opts, cx, out),
         Command::Search { terms, opts } => search_ranges(terms, opts, cx, out),
+        Command::Stale { opts } => stale(opts, cx, out),
     }
 }
 
@@ -1339,6 +1360,295 @@ fn print_ranges_json(
                     })
                 }),
                 text: clip(e.text, GrepOptions::MAX_COLUMNS),
+            })
+            .collect(),
+    };
+    let _ = serde_json::to_writer(&mut *out, &v);
+    let _ = writeln!(out);
+}
+
+/// 連鎖が止まった理由の説明。
+fn chain_end_reason(end: timeline::ChainEnd, chain: &[timeline::Step<'_>]) -> String {
+    use timeline::ChainEnd;
+    let last = chain.last();
+    match end {
+        ChainEnd::Latest => String::new(),
+        ChainEnd::NoLink => {
+            "変更先へのリンクがなく、同じページにも変更先の日付の行がない".to_string()
+        }
+        ChainEnd::NotFound => match last {
+            Some(st) => match st.date {
+                Some(d) => format!("リンク先 {} に {} の行がない", st.rel, dates::format(d)),
+                None => format!("変更先の日付が読めず、リンク先 {} の行が決まらない", st.rel),
+            },
+            None => "リンク先に変更先の日付の行がない".to_string(),
+        },
+        ChainEnd::BrokenLink => match last {
+            Some(st) => format!("リンク先のページがない（{}）", st.rel),
+            None => "リンク先のページがない".to_string(),
+        },
+        ChainEnd::Cycle => "変更の連鎖が輪になっている".to_string(),
+        ChainEnd::Max => format!("{} 段たどっても印が続く", chain.len()),
+    }
+}
+
+fn stale(o: &StaleOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8> {
+    use crate::stale::{self as st, Options};
+    let min_score = match &o.min_score {
+        None => None,
+        Some(s) => match s.trim().parse::<f64>() {
+            Ok(v) if (0.0..=1.0).contains(&v) => Some(v),
+            _ => {
+                return Err(crate::Error::Query(format!(
+                    "--min-score の「{s}」は 0 から 1 までの数として読めない"
+                )));
+            }
+        },
+    };
+    let cfg = cx.config;
+    let r = st::stale(
+        cx.bundle,
+        cfg,
+        &Options {
+            include_all: o.all,
+            paths: o.paths.clone(),
+            min_score,
+        },
+    )?;
+    let max = o.max.unwrap_or(cfg.stale.max);
+    let shown = if max == 0 {
+        r.candidates.len()
+    } else {
+        r.candidates.len().min(max)
+    };
+    if o.json {
+        print_stale_json(&r, cfg, &o.paths, shown, out);
+        return Ok(0);
+    }
+    let problems: Vec<&st::Mark<'_>> = r.problems().collect();
+    let _ = writeln!(
+        out,
+        "# stale: 印の行 {}（連鎖の不備 {}）・候補 {}（似ている度合い {:.2} 以上）",
+        r.marks.len(),
+        problems.len(),
+        r.candidates.len(),
+        r.min_score
+    );
+    if cfg.search.timeline.superseded.is_empty() {
+        let _ = writeln!(
+            out,
+            "# 変更の印が設定にないため、候補は探さない（[search.timeline] superseded）"
+        );
+        return Ok(0);
+    }
+    let mut summary = format!("# 見たページ {}", r.searched);
+    if !o.paths.is_empty() {
+        summary.push_str(&format!(
+            "（候補は --path {} のページだけ）",
+            o.paths.join(", ")
+        ));
+    }
+    if r.excluded > 0 {
+        summary.push_str(&format!(
+            "、除外 {}: {} — --all で含める",
+            r.excluded,
+            cfg.search.exclude.join(", ")
+        ));
+    }
+    let _ = writeln!(out, "{summary}");
+    if shown > 0 {
+        let _ = writeln!(
+            out,
+            "## 候補（印のない行のうち、印の行と同じ出典で中身が似ているもの。種類の付いた行が先、似ている順）"
+        );
+        for c in &r.candidates[..shown] {
+            let m = &r.marks[c.mark];
+            let mut line = format!(
+                "{}:{}｜{}｜{}｜{:.2} ≒ {}:{}",
+                c.rel,
+                c.line,
+                c.kind.unwrap_or("-"),
+                snippet(c.text.trim(), RANGE_SNIPPET),
+                c.score,
+                m.rel,
+                m.line
+            );
+            match m.changed {
+                Some(d) => line.push_str(&format!("（{} に変更）", dates::format(d))),
+                None => line.push_str("（変更あり）"),
+            }
+            match m.latest().and_then(|s| s.line.map(|l| (s, l))) {
+                Some((s, l)) => line.push_str(&format!(
+                    "｜最新: {}:{}（{}）「{}」",
+                    s.rel,
+                    l.line,
+                    dates::format(l.date),
+                    snippet(l.text.trim(), LATEST_SNIPPET)
+                )),
+                None => line.push_str(&format!(
+                    "｜最新は不明（{}）",
+                    chain_end_reason(m.end, &m.chain)
+                )),
+            }
+            let _ = writeln!(out, "{line}");
+        }
+        if shown < r.candidates.len() {
+            let _ = writeln!(
+                out,
+                "# ほかの候補 {}（--max で増やす。--path で絞る）",
+                r.candidates.len() - shown
+            );
+        }
+    }
+    if !problems.is_empty() {
+        let _ = writeln!(
+            out,
+            "## 連鎖の不備（変更の印の行から最新の行まで、たどれないもの）"
+        );
+        for m in &problems {
+            let midway = m.chain.iter().any(|s| s.line.is_some());
+            let mut why = chain_end_reason(m.end, &m.chain);
+            if midway {
+                why = format!("{} 段目の先で切れた: {why}", m.chain.len());
+            }
+            let _ = writeln!(
+                out,
+                "{}:{}｜{}｜{why}",
+                m.rel,
+                m.line,
+                snippet(m.text.trim(), RANGE_SNIPPET)
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# 判定はしない。候補の行と最新の行を読み、古いままなら印を付ける（またはその行を直す）"
+    );
+    Ok(0)
+}
+
+/// stale の結果を 1 行の JSON で出す。書式は README の「stale の JSON」。
+fn print_stale_json(
+    r: &crate::stale::StaleResult<'_>,
+    cfg: &Config,
+    paths: &[String],
+    shown: usize,
+    out: &mut impl Write,
+) {
+    use serde::Serialize;
+    #[derive(Serialize)]
+    struct Out<'a> {
+        marks: usize,
+        total_candidates: usize,
+        searched: usize,
+        excluded: usize,
+        exclude: &'a [String],
+        paths: &'a [String],
+        min_score: f64,
+        candidates: Vec<JCand<'a>>,
+        problems: Vec<JProblem<'a>>,
+    }
+    #[derive(Serialize)]
+    struct JCand<'a> {
+        rel: &'a str,
+        line: usize,
+        date: Option<String>,
+        kind: Option<&'a str>,
+        text: std::borrow::Cow<'a, str>,
+        score: f64,
+        superseded: JMark<'a>,
+        latest: Option<JLatest<'a>>,
+    }
+    #[derive(Serialize)]
+    struct JMark<'a> {
+        rel: &'a str,
+        line: usize,
+        date: Option<String>,
+        changed: Option<String>,
+        text: std::borrow::Cow<'a, str>,
+    }
+    #[derive(Serialize)]
+    struct JLatest<'a> {
+        date: String,
+        rel: &'a str,
+        line: usize,
+        kind: Option<&'a str>,
+        text: std::borrow::Cow<'a, str>,
+    }
+    #[derive(Serialize)]
+    struct JStep<'a> {
+        date: Option<String>,
+        rel: &'a str,
+        line: Option<usize>,
+    }
+    #[derive(Serialize)]
+    struct JProblem<'a> {
+        rel: &'a str,
+        line: usize,
+        text: std::borrow::Cow<'a, str>,
+        problem: &'static str,
+        chain: Vec<JStep<'a>>,
+    }
+    let round = |x: f64| (x * 1000.0).round() / 1000.0;
+    let v = Out {
+        marks: r.marks.len(),
+        total_candidates: r.candidates.len(),
+        searched: r.searched,
+        excluded: r.excluded,
+        exclude: if r.excluded > 0 {
+            &cfg.search.exclude
+        } else {
+            &[]
+        },
+        paths,
+        min_score: r.min_score,
+        candidates: r.candidates[..shown]
+            .iter()
+            .map(|c| {
+                let m = &r.marks[c.mark];
+                JCand {
+                    rel: c.rel,
+                    line: c.line,
+                    date: c.date.map(dates::format),
+                    kind: c.kind,
+                    text: clip(c.text, GrepOptions::MAX_COLUMNS),
+                    score: round(c.score),
+                    superseded: JMark {
+                        rel: m.rel,
+                        line: m.line,
+                        date: m.date.map(dates::format),
+                        changed: m.changed.map(dates::format),
+                        text: clip(m.text, GrepOptions::MAX_COLUMNS),
+                    },
+                    latest: m.latest().and_then(|s| {
+                        let l = s.line?;
+                        Some(JLatest {
+                            date: dates::format(l.date),
+                            rel: &s.rel,
+                            line: l.line,
+                            kind: l.kind,
+                            text: clip(l.text, GrepOptions::MAX_COLUMNS),
+                        })
+                    }),
+                }
+            })
+            .collect(),
+        problems: r
+            .problems()
+            .map(|m| JProblem {
+                rel: m.rel,
+                line: m.line,
+                text: clip(m.text, GrepOptions::MAX_COLUMNS),
+                problem: m.end.as_str(),
+                chain: m
+                    .chain
+                    .iter()
+                    .map(|s| JStep {
+                        date: s.date.map(dates::format),
+                        rel: &s.rel,
+                        line: s.line.map(|l| l.line),
+                    })
+                    .collect(),
             })
             .collect(),
     };

@@ -60,6 +60,12 @@ fn main() {
         okfast::timeline::timeline(&rr, &bundle, &cfg.search, cfg.search.timeline.max)
     });
     let marked = tl.iter().filter(|e| e.superseded.is_some()).count();
+    let (stale_first_t, _) = best(1, || {
+        okfast::stale::stale(&bundle, &cfg, &okfast::stale::Options::default()).unwrap()
+    });
+    let (stale_t, st) = best(5, || {
+        okfast::stale::stale(&bundle, &cfg, &okfast::stale::Options::default()).unwrap()
+    });
     let index_bytes: usize = bundle
         .pages
         .iter()
@@ -89,5 +95,11 @@ fn main() {
         "timeline ({} rows, {marked} superseded)  {timeline_t:?}",
         tl.len()
     );
+    println!(
+        "stale, first ({} marks, {} candidates)  {stale_first_t:?}",
+        st.marks.len(),
+        st.candidates.len()
+    );
+    println!("stale, in memory  {stale_t:?}");
     let _ = std::fs::remove_dir_all(&cache_dir);
 }

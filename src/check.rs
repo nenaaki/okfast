@@ -139,6 +139,7 @@ pub fn check(bundle: &Bundle, config: &Config, config_path: Option<&Path>) -> Re
     check_dictionary(&dict, config, &mut report);
     check_search(bundle, config, &mut report)?;
     check_search_ranges(bundle, config, &mut report)?;
+    check_stale(config, &mut report);
     Ok(report)
 }
 
@@ -829,4 +830,30 @@ fn check_search_ranges(bundle: &Bundle, config: &Config, report: &mut Report) ->
         report.sections.push(s.0);
     }
     Ok(())
+}
+
+/// `[stale]`（既定から変えたときだけ）。
+fn check_stale(config: &Config, report: &mut Report) {
+    let st = &config.stale;
+    let def = crate::config::StaleConfig::default();
+    if st.min_score == def.min_score && st.max == def.max {
+        return;
+    }
+    let mut s = SectionBuilder::new(format!(
+        "[stale] min_score = {}・max = {}",
+        st.min_score, st.max
+    ));
+    if config.search.timeline.superseded.is_empty() {
+        s.warn("[search.timeline] superseded がないので、okfast stale は候補を探さない");
+    }
+    if st.min_score < 0.2 {
+        s.info(format!(
+            "min_score = {}: 別の論点の行も候補に入りやすい（既定 {}）",
+            st.min_score, def.min_score
+        ));
+    }
+    if st.max == 0 {
+        s.info("max = 0: 候補をすべて出す");
+    }
+    report.sections.push(s.0);
 }

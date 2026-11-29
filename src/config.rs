@@ -24,6 +24,37 @@ pub struct Config {
     /// 検索。
     #[serde(default)]
     pub search: SearchConfig,
+    /// 最新の結論に追いついていない記述の候補（`okfast stale`）。
+    #[serde(default)]
+    pub stale: StaleConfig,
+}
+
+/// `okfast stale` の設定。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaleConfig {
+    /// 候補にする、印の行と似ている度合い（文字の 2-gram の Dice 係数、0〜1）の下限。
+    #[serde(default = "default_stale_min_score")]
+    pub min_score: f64,
+    /// 出す候補の数の上限（0 は無制限）。
+    #[serde(default = "default_stale_max")]
+    pub max: usize,
+}
+
+impl Default for StaleConfig {
+    fn default() -> Self {
+        StaleConfig {
+            min_score: default_stale_min_score(),
+            max: default_stale_max(),
+        }
+    }
+}
+
+fn default_stale_min_score() -> f64 {
+    0.3
+}
+fn default_stale_max() -> usize {
+    30
 }
 
 /// 同義語の取り出し方。
@@ -478,6 +509,12 @@ impl Config {
             return Err(err(
                 "[search.timeline] chain_max は 1 以上（変更先をたどる段数の上限）".into(),
             ));
+        }
+        if !(0.0..=1.0).contains(&c.stale.min_score) {
+            return Err(err(format!(
+                "[stale] min_score は 0 から 1 まで（{}）",
+                c.stale.min_score
+            )));
         }
         let sc = &c.search.sections;
         if !(sc.k1.is_finite() && sc.k1 >= 0.0) {

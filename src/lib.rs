@@ -29,6 +29,7 @@ pub mod ranges;
 pub mod search;
 pub mod sections;
 pub mod selector;
+pub mod stale;
 pub mod textindex;
 pub mod timeline;
 

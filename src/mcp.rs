@@ -1,10 +1,10 @@
 //! MCP（Model Context Protocol）サーバー。標準入出力で JSON-RPC 2.0 を 1 行 1 メッセージでやりとりする。
 //!
 //! AI のクライアント（Claude Code など）が okfast をツールとして直接呼べるようにする。シェルを通さないので、
-//! シェルの起動・フック・許可の確認のぶんだけ速い。ツールは `grep`・`search`・`aliases` で、出力は CLI と同じ。
+//! シェルの起動・フック・許可の確認のぶんだけ速い。ツールは `grep`・`search`・`aliases`・`stale` で、出力は CLI と同じ。
 //! 実行のしかた（常駐プロセスを使うか）は呼び出し側が `run` で渡す。
 
-use crate::command::{Command, GrepOptions, SearchOptions};
+use crate::command::{Command, GrepOptions, SearchOptions, StaleOptions};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 
@@ -90,7 +90,7 @@ fn initialize(params: &Value, root: &str) -> Value {
         "instructions": format!(
             "OKF バンドル（{root}）の .md を語で探すときは、Grep・rg・grep ではなく okfast の grep ツールを使う。\
              同義語の辞書で言い換え、全角・半角・大文字小文字・空白の違いを吸収し、主題のページを先に順位順で返す。\
-             答えを探して読む範囲（ページ:開始行-終了行）を決めたいときは search ツールを使う。\
+             答えを探して読む範囲（ページ:開始行-終了行）を決めたいときは search ツールを使う。             結論が変わったのに古いままの記述（変更の印の付け忘れ）を探すときは stale ツールを使う。\
              結果のパスはバンドルの root からの相対パス。続きは行番号で Read する。"
         ),
     })
@@ -161,6 +161,24 @@ fn tools(root: &str) -> Value {
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
         },
         {
+            "name": "stale",
+            "title": "okfast stale",
+            "description": format!(
+                "OKF バンドル（{root}）で、最新の結論に追いついていない記述の候補を探す。変更の印（設定の                  [search.timeline] superseded）の付いた行ごとに、同じ出典を引いていて中身が似ている、印のない行を返す                 （`パス:行｜種類｜抜粋｜点 ≒ 印の行（日付 に変更）｜最新: パス:行（日付）「抜粋」`）。判定はしないので、                 候補の行と最新の行を読んで古いままかを決める。変更の印から最新の行までたどれない印の行（連鎖の不備）も返す。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "array", "items": {"type": "string"}, "description": "この glob に当たるページの行だけを候補にする（exclude に当たるページも含める。印の行はバンドル全体から集める）"},
+                    "min_score": {"type": "number", "minimum": 0, "maximum": 1, "description": "候補にする、印の行と似ている度合い（0〜1）の下限（既定は設定の [stale] min_score）"},
+                    "max": {"type": "integer", "minimum": 0, "description": "出す候補の数の上限（既定は設定の [stale] max。0 は無制限）"},
+                    "json": {"type": "boolean", "description": "結果を 1 行の JSON で出す（プログラム用）"},
+                    "all": {"type": "boolean", "description": "設定の exclude を無視してすべてのページを見る"}
+                }
+            },
+            "annotations": {"readOnlyHint": true, "openWorldHint": false}
+        },
+        {
             "name": "aliases",
             "title": "okfast aliases",
             "description": "語が同義語の辞書でどう言い換えられるか（足す呼び名・条件つきの呼び名・主題のページ）を見る。",
@@ -192,6 +210,9 @@ fn call(params: &Value, run: &mut Runner<'_>) -> Result<Value, (i64, String)> {
         "aliases" => Command::Aliases {
             terms: terms(args)?,
             json: false,
+        },
+        "stale" => Command::Stale {
+            opts: stale_options(args)?,
         },
         _ => return Err((-32602, format!("知らないツール: {name}"))),
     };
@@ -289,15 +310,44 @@ fn search_options(args: &Value) -> Result<SearchOptions, (i64, String)> {
         body: num("body")?.unwrap_or(0),
         body_lines: num("body_lines")?.unwrap_or(SearchOptions::BODY_LINES),
         timeline: num("timeline")?,
-        paths: match args.get("path") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::String(s)) => vec![s.clone()],
-            Some(Value::Array(a)) if a.iter().all(Value::is_string) => a
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect(),
-            Some(_) => return Err((-32602, "path は glob の文字列か、その配列".to_string())),
+        paths: paths(args)?,
+    })
+}
+
+/// `path`（glob の文字列か、その配列）。
+fn paths(args: &Value) -> Result<Vec<String>, (i64, String)> {
+    match args.get("path") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(vec![s.clone()]),
+        Some(Value::Array(a)) if a.iter().all(Value::is_string) => Ok(a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()),
+        Some(_) => Err((-32602, "path は glob の文字列か、その配列".to_string())),
+    }
+}
+
+fn stale_options(args: &Value) -> Result<StaleOptions, (i64, String)> {
+    let flag = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
+    Ok(StaleOptions {
+        all: flag("all"),
+        json: flag("json"),
+        paths: paths(args)?,
+        // CLI と同じく文字列で渡し、読めるかは実行のときに確かめる
+        min_score: match args.get("min_score") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => Some(n.to_string()),
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err((-32602, "min_score は 0 から 1 までの数".to_string())),
+        },
+        max: match args.get("max") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or((-32602, "max は 0 以上の整数".to_string()))?,
+            ),
         },
     })
 }
@@ -341,7 +391,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["grep", "search", "aliases"]);
+        assert_eq!(names, ["grep", "search", "stale", "aliases"]);
         assert_eq!(r[2]["result"]["content"][0]["text"], "結果");
         assert_eq!(r[2]["result"]["isError"], false);
         assert_eq!(r[3]["id"], "x");

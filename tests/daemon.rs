@@ -187,3 +187,47 @@ fn daemon_matches_local_and_sees_changes() {
     std::fs::write(env.root.join("okfast.toml"), "[nope]\n").unwrap();
     assert_eq!(env.okfast(&["grep", "Widget"]).status.code(), Some(2));
 }
+
+#[test]
+fn stale_via_daemon_matches_local() {
+    let env = Env::new("stale");
+    // 試験用のバンドルに stale の材料を足す（印の行・写し・設定）
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stale");
+    let _ = std::fs::remove_dir_all(&env.root);
+    copy_dir(&src, &env.root);
+    let local = env.okfast(&["--no-daemon", "stale"]);
+    let _ = env.okfast(&["stale"]);
+    env.wait_ready();
+    let via = env.okfast(&["--stats", "stale"]);
+    let err = String::from_utf8_lossy(&via.stderr);
+    assert!(err.contains("常駐プロセスで実行"), "{err}");
+    assert_eq!(stdout(&via), stdout(&local));
+    assert!(stdout(&via).contains("候補 2"), "{}", stdout(&via));
+    for args in [
+        &["stale", "--json"][..],
+        &["stale", "--path", "notes/**", "-n", "1"],
+        &["stale", "--min-score", "0.75", "--all"],
+    ] {
+        let mut no = vec!["--no-daemon"];
+        no.extend_from_slice(args);
+        let a = env.okfast(args);
+        let b = env.okfast(&no);
+        assert_eq!(stdout(&a), stdout(&b), "{args:?}");
+        assert_eq!(a.status.code(), b.status.code(), "{args:?}");
+    }
+    // 写しに印を付けると、候補から消える
+    let p = env.root.join("meetings").join("0302.md");
+    let t = std::fs::read_to_string(&p).unwrap();
+    std::fs::write(
+        &p,
+        t.replace(
+            "【結論】Widget Pro の価格は据え置き",
+            "【結論・3/16に変更】Widget Pro の価格は据え置き",
+        ),
+    )
+    .unwrap();
+    let o = env.okfast(&["stale", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
+    assert_eq!(v["marks"], 4);
+    assert_eq!(v["total_candidates"], 1);
+}

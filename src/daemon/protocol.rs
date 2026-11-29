@@ -3,12 +3,12 @@
 //! 1 回の接続で、要求を 1 つ送り、応答を 1 つ受け取る。
 //! どちらも「長さ（u32 LE）＋中身」の 1 フレーム。中身の文字列・バイト列も「長さ（u32 LE）＋バイト」。
 
-use crate::command::{Command, GrepOptions, SearchOptions};
+use crate::command::{Command, GrepOptions, SearchOptions, StaleOptions};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// 形式の版。変えたら上げる。
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 const MAGIC_REQ: &[u8; 4] = b"OKFQ";
 const MAGIC_RES: &[u8; 4] = b"OKFR";
 /// 1 フレームの上限（壊れた入力で大きなメモリを取らないため）。
@@ -251,6 +251,26 @@ impl Request {
                             }
                         }
                     }
+                    Command::Stale { opts } => {
+                        e.u8(3);
+                        e.u8(u8::from(opts.all));
+                        e.u8(u8::from(opts.json));
+                        e.strs(&opts.paths);
+                        match &opts.min_score {
+                            None => e.u8(0),
+                            Some(s) => {
+                                e.u8(1);
+                                e.str(s);
+                            }
+                        }
+                        match opts.max {
+                            None => e.u8(0),
+                            Some(n) => {
+                                e.u8(1);
+                                e.u32(u32::try_from(n).unwrap_or(u32::MAX));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -315,6 +335,21 @@ impl Request {
                             body: d.u32()? as usize,
                             body_lines: d.u32()? as usize,
                             timeline: match d.u8()? {
+                                0 => None,
+                                _ => Some(d.u32()? as usize),
+                            },
+                        },
+                    },
+                    3 => Command::Stale {
+                        opts: StaleOptions {
+                            all: d.bool()?,
+                            json: d.bool()?,
+                            paths: d.strs()?,
+                            min_score: match d.u8()? {
+                                0 => None,
+                                _ => Some(d.str()?),
+                            },
+                            max: match d.u8()? {
                                 0 => None,
                                 _ => Some(d.u32()? as usize),
                             },
@@ -446,6 +481,34 @@ mod tests {
                     command: Box::new(Command::Search {
                         terms: vec!["a".into()],
                         opts: SearchOptions::default(),
+                    }),
+                },
+            },
+            Request {
+                build_id: "s".into(),
+                body: RequestBody::Run {
+                    root: PathBuf::from("r"),
+                    config: None,
+                    stats: false,
+                    command: Box::new(Command::Stale {
+                        opts: StaleOptions {
+                            all: true,
+                            json: true,
+                            paths: vec!["notes/**".into()],
+                            min_score: Some("0.4".into()),
+                            max: Some(0),
+                        },
+                    }),
+                },
+            },
+            Request {
+                build_id: "t".into(),
+                body: RequestBody::Run {
+                    root: PathBuf::from("r"),
+                    config: None,
+                    stats: false,
+                    command: Box::new(Command::Stale {
+                        opts: StaleOptions::default(),
                     }),
                 },
             },
