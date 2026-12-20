@@ -30,6 +30,9 @@ okfast の版を上げると、互換のない変更が入ることがありま�
 | frontmatter が読めない `.md` | 空の frontmatter として読んだ | 概念ではないので読まない | `config check` が理由つきで挙げる。YAML を直す |
 | root の外を指すシンボリックリンク（§3.2） | `.md` のファイルへのリンクは読んだ | 読まない | バンドルの中に置く |
 | 空の値（§11.2） | `title: ""` などを値として使った | null・空文字・空リストは、キーがないのと同じに扱う（`title` が空ならファイル名を題名にする） | なし |
+| `okfast stale`（§5.5） | 最新の結論に追いついていない記述の候補（本文からの推測）を出した | `stale_after` を過ぎたページだけを出す。今までの機能は `okfast drift` に移した | 今までの使い方は `stale` を `drift` に読み替える（CLI・MCP のツール名・`Bash(okfast drift:*)` の許可） |
+| 設定 `[stale]` | `min_score`・`max` | `[drift]` に名前を変えた。`[stale]` は知らない節としてエラーになる | `okfast.toml` の `[stale]` を `[drift]` に書き換える |
+| search の JSON | — | 範囲に `stale`（`stale_after` が切れているか書式の誤り）を足した。テキストの範囲の注記にも出す | なし |
 | `generated.at` の書式（§5） | 先頭の日付（`2026/01/10` も）を読んだ | RFC 3339 の日時（オフセット必須）か日付（`2026-01-10`）だけを読む。オフセットのない日時は読まない | 年のない日付の年を `generated.at` から決めているなら、書式を §5 にそろえる |
 
 
@@ -100,7 +103,8 @@ okfast -b <root> grep -C 2 -m 20 WP                   # 前後 2 行つき、1 �
 okfast -b <root> grep --full WP                       # 上限なしですべて出す
 okfast -b <root> grep --json WP                       # 1 行の JSON で出す（プログラム・試験用）
 okfast -b <root> search "Widget Pro" 価格              # 読む範囲（見出しの節）を関連度の順に返す（下の「読む範囲を返す検索」）
-okfast -b <root> stale                                # 変更の印を付け忘れた、古いままの記述の候補（下の「古いままの記述の候補」）
+okfast -b <root> stale                                # stale_after を過ぎたページ（下の「期限の切れたページ」）
+okfast -b <root> drift                                # 変更の印を付け忘れた、古いままの記述の候補（下の「古いままの記述の候補」）
 okfast -b <root> aliases "Widget Pro" [--json]        # 何に言い換えられるかだけを表示する
 okfast -b <root> config init > okfast.toml           # バンドルを走査して設定の下書きを作る
 okfast -b <root> config check                        # 設定をバンドルに当てて確かめる（警告なしで終了コード 0）
@@ -188,7 +192,7 @@ notes/meeting.md:6-7［2026-04-01｜§議題］
  "topics":[{"rel":"notes/widget.md","topic":1.0}],
  "ranges":[{"rel":"notes/widget.md","from":10,"to":16,"title":"Widget Pro","heading":"価格","headings":["概要","価格"],
             "section":[10,16],"partial":false,"date":"2026-03-02","meta":{"credibility":"A"},"score":4.038,"terms":1,
-            "boosted":false,"topic":1.0,"must":false,"recent":false,
+            "boosted":false,"topic":1.0,"must":false,"recent":false,"stale":false,
             "hits":[{"line":10,"text":"## 価格","score":4.038,"date":null}],
             "body":[{"line":10,"text":"## 価格"},{"line":11,"text":"価格は次のとおり。"}],"body_over_limit":false}],
  "rest":[{"rel":"notes/a.md","from":3,"to":9,"score":0.5,"date":null}],
@@ -201,25 +205,64 @@ notes/meeting.md:6-7［2026-04-01｜§議題］
               "text":"| 2026-01-10 | 【決定・3/2に変更】価格は据え置き（→ [3/2](widget.md)） |"}]}
 ```
 
-- `ranges` は出す範囲を、必ず読む範囲（`must`）→ 上位 → 新しい記録（`recent`）の順に並べます。`rest` は出さなかった範囲（順位順）
+- `ranges` は出す範囲を、必ず読む範囲（`must`）→ 上位 → 新しい記録（`recent`）の順に並べます。`stale` は、ページの `stale_after` が切れているか書式の誤りか（上の「期限の切れたページ」）。`rest` は出さなかった範囲（順位順）
 - `section` は節全体の行、`partial` は節の一部を切り出したか、`meta` は `show_keys` の値です。`hits` は範囲の中の当たった行すべて（1 行 300 文字まで）
 - `body` は `--body` で返した範囲の本文（行番号つき。1 行 2000 文字まで）、返さなかった範囲では `null`。`body_over_limit` は、本文を求めたが `--body-lines` の上限を超えたので返さなかったか
 - `timeline` は時系列の一覧（日付の新しい順）。`kind` は種類の名前（なければ `null`）、`superseded` は変更の印があるか、`superseded_by` は印の中身 `{date, rel, line}`（変更先の日付と、直接の変更先の行。分からなければ `null`）。`chain` はたどった変更先 `[{date, rel, line}]`（印の行の次から順に。行が決まらなければ `line` が `null`、リンク切れなら `rel` はリンク先のパス）、`chain_end` は止まった理由（`latest`・`no_link`・`not_found`・`broken_link`・`cycle`・`max`。印がなければ `null`）、`latest` は最新の行 `{date, rel, line, kind, text}`（`chain_end` が `latest` のときだけ）
 - `headings` は節の見出しの階層（いちばん上から）、`heading` はその最後の見出しです。`topic` はページの主題の度合い `share`（0〜1）、`boosted` は辞書の boost のリンク先か。`topics` は主題のページを `share` の高い順に並べたもの、`paths` は `--path` の glob です
 
-### 古いままの記述の候補（`okfast stale`）
+### 期限の切れたページ（`okfast stale`）
 
-同じ結論が会議の記録・決定事項の一覧・要件のページ・人物のページなどに写されたあと、結論が変わると、写したそれぞれに変更の印（例: `【結論・3/16に変更】`）を手で付けて回ることになります。1 か所でも付け忘れると、古い結論のまま残ります。`stale` は、印の付け忘れの**候補**を返します。
+OKF 0.3 §5.5 の `stale_after` を過ぎたページを返します。stale は「中身をもう一度確かめる必要がある」の意味で、誤りという意味ではありません。鮮度は `stale_after` だけから決めます（本文から推測した、古いままの記述の候補は下の `okfast drift`）。
 
 ```sh
-okfast -b <root> stale                          # 候補を 30 件まで（[stale] max）と、連鎖の不備
-okfast -b <root> stale --path "requirements/**"  # この glob のページの行だけを候補にする（印の行はバンドル全体から）
-okfast -b <root> stale --min-score 0.4          # 似ている度合いの下限（既定は [stale] min_score = 0.3）
-okfast -b <root> stale -n 0 --json              # 全件を 1 行の JSON で
+okfast -b <root> stale                          # 今の時点で stale_after を過ぎたページと、書式の誤り
+okfast -b <root> stale --within 30d             # 30 日のうちに切れるページも出す（12h・2w も可）
+okfast -b <root> stale --at 2027-04-01          # この時点で調べる（2027-04-01T09:00:00+09:00 の形も可）
+okfast -b <root> stale --path "metrics/**" --json
 ```
 
 ```text
-# stale: 印の行 20（連鎖の不備 1）・候補 17（似ている度合い 0.30 以上）
+# stale: stale_after のあるページ 7・切れた 1・まもなく 2（30d 以内）・書式の誤り 1（時点 2026-12-20T09:00:00Z）
+# 見たページ 40、除外 2: raw/** — --all で含める
+## 切れた（stale_after を過ぎた。誤りという意味ではなく、もう一度確かめる。期限の古い順）
+metrics/margin.md:5｜粗利率｜stale_after: 2026-09-23T00:00:00Z（88 日前）
+## まもなく切れる（期限の早い順）
+tables/orders.md:6｜受注｜stale_after: 2026-12-31T23:00:00+09:00（あと 11 日）
+## 書式の誤り（読めない値は新しいものとして扱わない。2026-06-30T00:00:00Z のようなオフセットつきの日時か、2026-06-30 で書き直す）
+notes/plan.md:4｜計画｜stale_after: 2026/09/23
+# 判定はしない。中身を確かめ、まだ正しければ stale_after を先に延ばす（違っていれば直す）
+```
+
+- `now >= stale_after` のページを「切れた」とします。値は §5 の書式（RFC 3339 のオフセットつきの日時か、日付だけ＝その日の UTC の 0 時）だけを読み、オフセットは UTC に直して比べます
+- 読めない値（`2026/09/23`、オフセットのない日時、数など）は、新しいものとして扱わず「書式の誤り」に出します（§5.5）。null・空の値はキーがないのと同じです
+- `search` も、`stale_after` が切れたページ（と書式の誤りのページ）の範囲に［stale_after 切れ（値）］の注記と、JSON の `"stale": true` を付けます。順位は変えません
+- 終了コードは結果によらず 0（エラーは 2）。`[search] exclude` のページは見ません（`--all` で含める。`--path` を付ければ、その glob のページだけを exclude によらず見る）
+
+`stale --json` の形:
+
+```json
+{"at":"2026-12-20T09:00:00Z","within":"30d","searched":40,"excluded":2,"exclude":["raw/**"],"paths":[],"with_key":7,"fresh":3,
+ "stale":[{"rel":"metrics/margin.md","line":5,"title":"粗利率","stale_after":"2026-09-23T00:00:00Z","days":88}],
+ "soon":[{"rel":"tables/orders.md","line":6,"title":"受注","stale_after":"2026-12-31T23:00:00+09:00","days":11}],
+ "malformed":[{"rel":"notes/plan.md","line":4,"title":"計画","stale_after":"2026/09/23","days":null}]}
+```
+
+- `days` は、切れたものは切れてからの日数、まもなく切れるものは切れるまでの日数（切り捨て）。`with_key` は `stale_after` のあるページの数、`fresh` はそのうちまだ切れていないもの（`soon` を除く）
+
+### 古いままの記述の候補（`okfast drift`）
+
+同じ結論が会議の記録・決定事項の一覧・要件のページ・人物のページなどに写されたあと、結論が変わると、写したそれぞれに変更の印（例: `【結論・3/16に変更】`）を手で付けて回ることになります。1 か所でも付け忘れると、古い結論のまま残ります。`drift` は、印の付け忘れの**候補**を返します。
+
+```sh
+okfast -b <root> drift                          # 候補を 30 件まで（[drift] max）と、連鎖の不備
+okfast -b <root> drift --path "requirements/**"  # この glob のページの行だけを候補にする（印の行はバンドル全体から）
+okfast -b <root> drift --min-score 0.4          # 似ている度合いの下限（既定は [drift] min_score = 0.3）
+okfast -b <root> drift -n 0 --json              # 全件を 1 行の JSON で
+```
+
+```text
+# drift: 印の行 20（連鎖の不備 1）・候補 17（似ている度合い 0.30 以上）
 # 見たページ 288、除外 18: references/transcripts/** — --all で含める
 ## 候補（印のない行のうち、印の行と同じ出典で中身が似ているもの。種類の付いた行が先、似ている順）
 meetings/0302.md:7｜conclusion｜【結論】Widget Pro の価格は据え置き｜0.77 ≒ decisions.md:9（2026-03-16 に変更）｜最新: meetings/0316.md:7（2026-03-16）「【結論】Widget Pro の価格は 5% 上げる」
@@ -230,7 +273,7 @@ decisions.md:10｜| 3/5 | 【結論・3/20に変更】Widget Pro の色は青（
 
 - 変更の印（`[search.timeline] superseded`）の行ごとに、次の 3 つがそろった行を候補にします
   1. **同じ出典を引いている**: 印の行と同じページの行、印の行のページへのリンクがある行、印の行と同じ出典（リンク先のページ・脚注の定義の本文、または脚注の id と定義の中の日付）を引いている行、印の行が出典として引いているページの行、印の行と同じ日付の行（同じ日の出来事。会議の記録の行は脚注を持たないことが多いため）。変更先（連鎖でたどったページ）は出典に数えません
-  2. **中身が似ている**: 印の行との文字の 2-gram の重なり（Dice 係数）が `[stale] min_score`（既定 0.3）以上。リンクは表示の文字ごと除いて比べます（変更先へのリンクの題名や、関連ページの一覧の行が似ているとみなされないように）
+  2. **中身が似ている**: 印の行との文字の 2-gram の重なり（Dice 係数）が `[drift] min_score`（既定 0.3）以上。リンクは表示の文字ごと除いて比べます（変更先へのリンクの題名や、関連ページの一覧の行が似ているとみなされないように）
   3. **印がない**
 - さらに、日付が変更先の日付より前の行に絞ります（変更の後に書かれた行は、新しい結論を書いていることが多いため）。日付の取れない行は絞りません
 - 1 つの行が複数の印の行に似ていれば、いちばん似ている印の行を理由にします。並びは種類の付いた行が先、その中で似ている順です
@@ -240,7 +283,7 @@ decisions.md:10｜| 3/5 | 【結論・3/20に変更】Widget Pro の色は青（
 - 実データ（約 300 ページ、印の行 20）の評価: 同じ結論に印の付いた行が 2 つ以上ある組から 1 つずつ印を外した 17 件のうち、16 件を見つけました（外した行の点は最低 0.44）。外す前の状態の候補は、0.3 以上で 17 件（読んで確かめると約 13 件が本当に古いまま）、0.4 以上で 8 件でした
 - 時間: 同じバンドルで、メモリ上の計算は約 30ms、CLI 全体は常駐プロセスありで約 100ms・なしで約 190ms です
 
-`stale --json` の形:
+`drift --json` の形:
 
 ```json
 {"marks":3,"total_candidates":2,"searched":6,"excluded":0,"exclude":[],"paths":[],"min_score":0.3,
@@ -256,7 +299,7 @@ decisions.md:10｜| 3/5 | 【結論・3/20に変更】Widget Pro の色は青（
 
 ### 常駐プロセス
 
-`grep`・`search`・`aliases`・`stale` は、まず常駐プロセスに問い合わせます。常駐プロセスは、バンドルのページ・正規化済みの本文・同義語の辞書をすべてメモリに持ち、ファイルの変更を OS の通知で監視しています。いなければその回は自分で実行し、常駐プロセスを裏で起動します（次の回から速くなります）。
+`grep`・`search`・`aliases`・`stale`・`drift` は、まず常駐プロセスに問い合わせます。常駐プロセスは、バンドルのページ・正規化済みの本文・同義語の辞書をすべてメモリに持ち、ファイルの変更を OS の通知で監視しています。いなければその回は自分で実行し、常駐プロセスを裏で起動します（次の回から速くなります）。
 
 - 変更は、問い合わせに答える前にすべて反映します。ページの追加・変更・削除、ディレクトリの追加・名前の変更、`okfast.toml` の変更を、書いた直後の問い合わせから反映します
 - 本文の合計が上限（既定 256 MiB、`OKFAST_DAEMON_MAX_MB`）を超えるバンドルは扱わず、自分で実行します
@@ -287,11 +330,11 @@ OKF 0.3 には同義語の決まりがない（type も frontmatter のキーも
 
 ### MCP サーバー
 
-`okfast -b <root> mcp` で、標準入出力の MCP サーバーとして動きます。AI のクライアント（Claude Code など）は、`grep`・`search`・`aliases`・`stale` をツールとして直接呼べます。
+`okfast -b <root> mcp` で、標準入出力の MCP サーバーとして動きます。AI のクライアント（Claude Code など）は、`grep`・`search`・`aliases`・`stale`・`drift` をツールとして直接呼べます。
 
 - シェルを通さないので、呼び出しのたびのシェルの起動・フック・許可の確認がかかりません（Windows では 1 回あたり数秒になることがあります）
 - Bash を持たないエージェント（Read・Grep・Glob だけのものなど）にも、ツールとして渡せます
-- ツールの引数は CLI のオプションと同じ名前です（`terms`、`pages`、`files`、`count`、`json`、`context`、`max_per_page`、`max_pages`、`max_columns`、`max_chars`、`full`、`all`、`no_aliases`）。search は `terms`、`top`、`per_page`、`recent`、`since`、`sort`（`relevance` か `date`）、`path`（glob の配列）、`body`、`body_lines`、`timeline`、`json`、`all`、`no_aliases`。stale は `path`、`min_score`、`max`、`json`、`all`。出力も CLI と同じです
+- ツールの引数は CLI のオプションと同じ名前です（`terms`、`pages`、`files`、`count`、`json`、`context`、`max_per_page`、`max_pages`、`max_columns`、`max_chars`、`full`、`all`、`no_aliases`）。search は `terms`、`top`、`per_page`、`recent`、`since`、`sort`（`relevance` か `date`）、`path`（glob の配列）、`body`、`body_lines`、`timeline`、`json`、`all`、`no_aliases`。stale は `at`、`within`、`path`、`json`、`all`。drift は `path`、`min_score`、`max`、`json`、`all`。出力も CLI と同じです
 - 検索は CLI と同じく常駐プロセスを使います（`--no-daemon` を付ければ使いません）。ファイルの変更はすぐに反映します
 
 Claude Code では、バンドルを持つリポジトリの `.mcp.json` に書きます（`okfast` に PATH が通っていなければ、実行ファイルのパスを書きます）。
@@ -304,7 +347,7 @@ Claude Code では、バンドルを持つリポジトリの `.mcp.json` に書�
 }
 ```
 
-ツールは `mcp__okfast__grep`・`mcp__okfast__search`・`mcp__okfast__aliases`・`mcp__okfast__stale` という名前になります。`.claude/settings.json` に次のように書くと、確認なしで使わせられ、`.mcp.json` のサーバーを使うかの確認も出ません。
+ツールは `mcp__okfast__grep`・`mcp__okfast__search`・`mcp__okfast__aliases`・`mcp__okfast__stale`・`mcp__okfast__drift` という名前になります。`.claude/settings.json` に次のように書くと、確認なしで使わせられ、`.mcp.json` のサーバーを使うかの確認も出ません。
 
 ```json
 {
@@ -334,7 +377,8 @@ Claude Code は、何も言わなければ Grep ツール（中身は ripgrep）
 - 問いに答えるために読む範囲を決めたいときは `okfast -b knowledge search --body 3 <語>...` を使う。本文の付いた範囲は Read しなくてよい。本文のない範囲は `パス:開始行-終了行` をそのまま Read する
 - okfast は同義語の辞書で言い換え、表記の揺れを吸収する。自分で同義語を `|` で並べなくてよい
 - Grep を使ってよいのは、正規表現が必要なとき、`.md` 以外のファイルを探すとき、okfast がエラーになったときだけ
-- 結論の変更をナレッジに反映したあとは `okfast -b knowledge stale` で、変更の印の付け忘れの候補を確かめる
+- 結論の変更をナレッジに反映したあとは `okfast -b knowledge drift` で、変更の印の付け忘れの候補を確かめる
+- 見直しの期日（`stale_after`）を過ぎたページは `okfast -b knowledge stale` で確かめる
 ```
 
 **3. 許可を与える**
@@ -344,7 +388,7 @@ Claude Code は、何も言わなければ Grep ツール（中身は ripgrep）
 ```json
 {
   "permissions": {
-    "allow": ["Bash(okfast grep:*)", "Bash(okfast search:*)", "Bash(okfast aliases:*)", "Bash(okfast stale:*)", "Bash(okfast -b:*)"]
+    "allow": ["Bash(okfast grep:*)", "Bash(okfast search:*)", "Bash(okfast aliases:*)", "Bash(okfast stale:*)", "Bash(okfast drift:*)", "Bash(okfast -b:*)"]
   }
 }
 ```
@@ -375,9 +419,10 @@ src/sections.rs     本文を見出しで節に分ける（ページごとに 1 
 src/dates.rs        行の日付の取り出し（設定の date_sources に従う）
 src/ranges.rs       読む範囲を返す検索（節にまとめ、BM25 で順位を付け、新しい記録・必ず読む範囲を足す）
 src/timeline.rs     search が返した範囲の、日付つきの行の時系列の一覧（種類・変更の印は設定のパターン。印の行のリンクをたどって最新の行を探す）
-src/stale.rs        最新の結論に追いついていない記述の候補（okfast stale。同じ出典・中身が似ている・印がない行）
-src/command.rs      grep・search・aliases・stale の実行と出力（CLI と常駐プロセスで共有）
-src/mcp.rs          MCP サーバー（標準入出力の JSON-RPC。ツールは grep・search・aliases・stale）
+src/stale.rs        stale_after（OKF 0.3 §5.5）を過ぎたページ（okfast stale）
+src/drift.rs        最新の結論に追いついていない記述の候補（okfast drift。同じ出典・中身が似ている・印がない行）
+src/command.rs      grep・search・aliases・stale・drift の実行と出力（CLI と常駐プロセスで共有）
+src/mcp.rs          MCP サーバー（標準入出力の JSON-RPC。ツールは grep・search・aliases・stale・drift）
 src/daemon/         常駐プロセス（mod.rs: 起動と問い合わせ、state.rs: メモリ上の状態と監視、ipc.rs: 接続口、protocol.rs: 形式）
 src/main.rs         CLI
 examples/           設定例・段階ごとの時間計測（timing.rs）
@@ -385,7 +430,7 @@ benches/            criterion ベンチマーク
 docs/config.md      okfast.toml の書式（バイナリに埋め込み、okfast config reference で表示）
 docs/spec/          OKF 0.3 仕様メモ・参照資料
 skills/             Claude Code 用のスキル（okfast-search: 検索、okfast-config: 設定）
-tests/              結合テスト（fixtures/bundle が試験用バンドル、fixtures/stale が stale の試験用バンドル）
+tests/              結合テスト（fixtures/bundle が試験用バンドル、fixtures/drift が drift と stale の試験用バンドル）
 ```
 
 ## ライセンス

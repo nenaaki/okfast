@@ -268,7 +268,7 @@ fn reference_documents_every_key() {
         "`kinds_only`",
         "`hits_only`",
         "`chain_max`",
-        "[stale]",
+        "[drift]",
         "`min_score`",
         "`max`",
         "{date}",
@@ -384,18 +384,26 @@ superseded = ["【結論・{date}に変更】", "（廃止）"]
 }
 
 #[test]
-fn check_reports_stale_settings() {
+fn old_stale_section_points_to_drift() {
+    let e = Config::parse("[stale]\nmax = 3\n", None)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("[drift] に名前を変えた"), "{e}");
+}
+
+#[test]
+fn check_reports_drift_settings() {
     let bundle = Bundle::load(&fixture()).unwrap();
-    // 既定のままなら [stale] の節は出さない
+    // 既定のままなら [drift] の節は出さない
     let cfg = Config::parse("", None).unwrap();
     let r = check(&bundle, &cfg, Some(Path::new("okfast.toml"))).unwrap();
-    assert!(!all_messages(&r).contains("[stale]"));
+    assert!(!all_messages(&r).contains("[drift]"));
     // 変えたのに変更の印がなければ警告する
-    let cfg = Config::parse("[stale]\nmin_score = 0.1\nmax = 0\n", None).unwrap();
+    let cfg = Config::parse("[drift]\nmin_score = 0.1\nmax = 0\n", None).unwrap();
     let r = check(&bundle, &cfg, Some(Path::new("okfast.toml"))).unwrap();
     let w = warnings(&r).join("\n");
     assert!(
-        w.contains("superseded がないので、okfast stale は候補を探さない"),
+        w.contains("superseded がないので、okfast drift は候補を探さない"),
         "{w}"
     );
     let all = all_messages(&r);

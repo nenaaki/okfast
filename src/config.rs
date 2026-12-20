@@ -24,36 +24,36 @@ pub struct Config {
     /// 検索。
     #[serde(default)]
     pub search: SearchConfig,
-    /// 最新の結論に追いついていない記述の候補（`okfast stale`）。
+    /// 最新の結論に追いついていない記述の候補（`okfast drift`）。
     #[serde(default)]
-    pub stale: StaleConfig,
+    pub drift: DriftConfig,
 }
 
-/// `okfast stale` の設定。
+/// `okfast drift` の設定。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StaleConfig {
+pub struct DriftConfig {
     /// 候補にする、印の行と似ている度合い（文字の 2-gram の Dice 係数、0〜1）の下限。
-    #[serde(default = "default_stale_min_score")]
+    #[serde(default = "default_drift_min_score")]
     pub min_score: f64,
     /// 出す候補の数の上限（0 は無制限）。
-    #[serde(default = "default_stale_max")]
+    #[serde(default = "default_drift_max")]
     pub max: usize,
 }
 
-impl Default for StaleConfig {
+impl Default for DriftConfig {
     fn default() -> Self {
-        StaleConfig {
-            min_score: default_stale_min_score(),
-            max: default_stale_max(),
+        DriftConfig {
+            min_score: default_drift_min_score(),
+            max: default_drift_max(),
         }
     }
 }
 
-fn default_stale_min_score() -> f64 {
+fn default_drift_min_score() -> f64 {
     0.3
 }
-fn default_stale_max() -> usize {
+fn default_drift_max() -> usize {
     30
 }
 
@@ -475,7 +475,14 @@ impl Config {
             path: path.map(Path::to_path_buf),
             message,
         };
-        let c: Config = toml::from_str(src).map_err(|e| err(e.to_string()))?;
+        let c: Config = toml::from_str(src).map_err(|e| {
+            let mut m = e.to_string();
+            // 0.7.0 で名前を変えた節
+            if m.contains("unknown field `stale`") {
+                m.push_str("\n[stale] は 0.7.0 で [drift] に名前を変えた（okfast stale は stale_after を見るコマンドになった）。[drift] に書き換える");
+            }
+            err(m)
+        })?;
         for s in &c.search.recent.date_sources {
             if DateSource::parse(s).is_none() {
                 return Err(err(format!(
@@ -510,10 +517,10 @@ impl Config {
                 "[search.timeline] chain_max は 1 以上（変更先をたどる段数の上限）".into(),
             ));
         }
-        if !(0.0..=1.0).contains(&c.stale.min_score) {
+        if !(0.0..=1.0).contains(&c.drift.min_score) {
             return Err(err(format!(
-                "[stale] min_score は 0 から 1 まで（{}）",
-                c.stale.min_score
+                "[drift] min_score は 0 から 1 まで（{}）",
+                c.drift.min_score
             )));
         }
         let sc = &c.search.sections;

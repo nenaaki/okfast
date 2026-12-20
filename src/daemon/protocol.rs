@@ -3,12 +3,12 @@
 //! 1 回の接続で、要求を 1 つ送り、応答を 1 つ受け取る。
 //! どちらも「長さ（u32 LE）＋中身」の 1 フレーム。中身の文字列・バイト列も「長さ（u32 LE）＋バイト」。
 
-use crate::command::{Command, GrepOptions, SearchOptions, StaleOptions};
+use crate::command::{Command, DriftOptions, GrepOptions, SearchOptions, StaleOptions};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// 形式の版。変えたら上げる。
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 const MAGIC_REQ: &[u8; 4] = b"OKFQ";
 const MAGIC_RES: &[u8; 4] = b"OKFR";
 /// 1 フレームの上限（壊れた入力で大きなメモリを取らないため）。
@@ -252,6 +252,21 @@ impl Request {
                         }
                     }
                     Command::Stale { opts } => {
+                        e.u8(4);
+                        e.u8(u8::from(opts.all));
+                        e.u8(u8::from(opts.json));
+                        e.strs(&opts.paths);
+                        for v in [&opts.at, &opts.within] {
+                            match v {
+                                None => e.u8(0),
+                                Some(s) => {
+                                    e.u8(1);
+                                    e.str(s);
+                                }
+                            }
+                        }
+                    }
+                    Command::Drift { opts } => {
                         e.u8(3);
                         e.u8(u8::from(opts.all));
                         e.u8(u8::from(opts.json));
@@ -340,8 +355,23 @@ impl Request {
                             },
                         },
                     },
-                    3 => Command::Stale {
+                    4 => Command::Stale {
                         opts: StaleOptions {
+                            all: d.bool()?,
+                            json: d.bool()?,
+                            paths: d.strs()?,
+                            at: match d.u8()? {
+                                0 => None,
+                                _ => Some(d.str()?),
+                            },
+                            within: match d.u8()? {
+                                0 => None,
+                                _ => Some(d.str()?),
+                            },
+                        },
+                    },
+                    3 => Command::Drift {
+                        opts: DriftOptions {
                             all: d.bool()?,
                             json: d.bool()?,
                             paths: d.strs()?,
@@ -490,8 +520,8 @@ mod tests {
                     root: PathBuf::from("r"),
                     config: None,
                     stats: false,
-                    command: Box::new(Command::Stale {
-                        opts: StaleOptions {
+                    command: Box::new(Command::Drift {
+                        opts: DriftOptions {
                             all: true,
                             json: true,
                             paths: vec!["notes/**".into()],
@@ -503,6 +533,34 @@ mod tests {
             },
             Request {
                 build_id: "t".into(),
+                body: RequestBody::Run {
+                    root: PathBuf::from("r"),
+                    config: None,
+                    stats: false,
+                    command: Box::new(Command::Drift {
+                        opts: DriftOptions::default(),
+                    }),
+                },
+            },
+            Request {
+                build_id: "u".into(),
+                body: RequestBody::Run {
+                    root: PathBuf::from("r"),
+                    config: None,
+                    stats: false,
+                    command: Box::new(Command::Stale {
+                        opts: StaleOptions {
+                            all: true,
+                            json: true,
+                            paths: vec!["notes/**".into()],
+                            at: Some("2027-01-01".into()),
+                            within: Some("30d".into()),
+                        },
+                    }),
+                },
+            },
+            Request {
+                build_id: "v".into(),
                 body: RequestBody::Run {
                     root: PathBuf::from("r"),
                     config: None,

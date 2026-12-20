@@ -60,11 +60,11 @@ fn main() {
         okfast::timeline::timeline(&rr, &bundle, &cfg.search, cfg.search.timeline.max)
     });
     let marked = tl.iter().filter(|e| e.superseded.is_some()).count();
-    let (stale_first_t, _) = best(1, || {
-        okfast::stale::stale(&bundle, &cfg, &okfast::stale::Options::default()).unwrap()
+    let (drift_first_t, _) = best(1, || {
+        okfast::drift::drift(&bundle, &cfg, &okfast::drift::Options::default()).unwrap()
     });
-    let (stale_t, st) = best(5, || {
-        okfast::stale::stale(&bundle, &cfg, &okfast::stale::Options::default()).unwrap()
+    let (drift_t, st) = best(5, || {
+        okfast::drift::drift(&bundle, &cfg, &okfast::drift::Options::default()).unwrap()
     });
     let index_bytes: usize = bundle
         .pages
@@ -96,10 +96,10 @@ fn main() {
         tl.len()
     );
     println!(
-        "stale, first ({} marks, {} candidates)  {stale_first_t:?}",
+        "drift, first ({} marks, {} candidates)  {drift_first_t:?}",
         st.marks.len(),
         st.candidates.len()
     );
-    println!("stale, in memory  {stale_t:?}");
+    println!("drift, in memory  {drift_t:?}");
     let _ = std::fs::remove_dir_all(&cache_dir);
 }

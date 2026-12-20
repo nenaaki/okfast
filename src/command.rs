@@ -1,4 +1,4 @@
-//! `grep`・`search`・`aliases`・`stale` の実行と出力。CLI と常駐プロセスで共有する。
+//! `grep`・`search`・`aliases`・`stale`・`drift` の実行と出力。CLI と常駐プロセスで共有する。
 
 use crate::aliases::Dictionary;
 use crate::bundle::Bundle;
@@ -27,10 +27,15 @@ pub enum Command {
         /// 指定。
         opts: SearchOptions,
     },
-    /// 最新の結論に追いついていない記述の候補を探す。
+    /// `stale_after`（OKF 0.3 §5.5）を過ぎたページを探す。
     Stale {
         /// 指定。
         opts: StaleOptions,
+    },
+    /// 最新の結論に追いついていない記述の候補を探す。
+    Drift {
+        /// 指定。
+        opts: DriftOptions,
     },
     /// 言い換えを表示する。
     Aliases {
@@ -166,11 +171,26 @@ pub struct StaleOptions {
     pub all: bool,
     /// 結果を 1 つの JSON で出す。
     pub json: bool,
+    /// 空でなければ、この glob に当たるページだけを見る（`exclude` に当たるページも含める）。
+    pub paths: Vec<String>,
+    /// 調べる時点（OKF 0.3 §5 の書式。`None` は今）。
+    pub at: Option<String>,
+    /// まもなく切れるとみなす期間（`30d`・`12h`・`2w`。`None` は出さない）。
+    pub within: Option<String>,
+}
+
+/// drift の出し方。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriftOptions {
+    /// exclude を無視する。
+    pub all: bool,
+    /// 結果を 1 つの JSON で出す。
+    pub json: bool,
     /// 空でなければ、この glob に当たるページの行だけを候補にする（`exclude` に当たるページも含める）。
     pub paths: Vec<String>,
-    /// 似ている度合いの下限（0〜1 の数の文字列。`None` は設定の `[stale] min_score`）。
+    /// 似ている度合いの下限（0〜1 の数の文字列。`None` は設定の `[drift] min_score`）。
     pub min_score: Option<String>,
-    /// 出す候補の数の上限（`None` は設定の `[stale] max`。0 は無制限）。
+    /// 出す候補の数の上限（`None` は設定の `[drift] max`。0 は無制限）。
     pub max: Option<usize>,
 }
 
@@ -194,6 +214,7 @@ pub fn run(cmd: &Command, cx: &Context<'_>, out: &mut impl Write) -> Result<u8> 
         Command::Grep { terms, opts } => grep(terms, opts, cx, out),
         Command::Search { terms, opts } => search_ranges(terms, opts, cx, out),
         Command::Stale { opts } => stale(opts, cx, out),
+        Command::Drift { opts } => drift(opts, cx, out),
     }
 }
 
@@ -1036,7 +1057,23 @@ fn range_notes(rg: &ranges::Range<'_>, cfg: &crate::config::SearchConfig) -> Vec
     if rg.partial {
         notes.push(format!("節 {}-{} の一部", rg.section.0, rg.section.1));
     }
+    match page_stale(rg.page) {
+        Some(crate::stale::State::Stale(_)) => notes.push(format!(
+            "stale_after 切れ（{}）",
+            rg.page
+                .frontmatter()
+                .string(crate::stale::KEY)
+                .unwrap_or_default()
+        )),
+        Some(crate::stale::State::Malformed) => notes.push("stale_after の書式の誤り".to_string()),
+        _ => {}
+    }
     notes
+}
+
+/// ページの `stale_after`（OKF 0.3 §5.5）の今の状態。切れたか書式の誤り（新しいものとして扱わない）なら返す。
+fn page_stale(page: &crate::bundle::Page) -> Option<crate::stale::State> {
+    crate::stale::page_state(page, dates::Timestamp::now(), 0).filter(|s| !s.is_fresh())
 }
 
 /// 範囲の本文の 1 行の文字数の上限（極端に長い行だけを切る）。
@@ -1194,6 +1231,7 @@ fn print_ranges_json(
         topic: f64,
         must: bool,
         recent: bool,
+        stale: bool,
         hits: Vec<JHit<'a>>,
         body: Option<Vec<JLine<'a>>>,
         body_over_limit: bool,
@@ -1262,6 +1300,7 @@ fn print_ranges_json(
             topic: round(x.topic),
             must: x.kind == Kind::Must,
             recent: x.kind == Kind::Recent,
+            stale: page_stale(x.page).is_some(),
             hits: x
                 .hits
                 .iter()
@@ -1394,6 +1433,175 @@ fn chain_end_reason(end: timeline::ChainEnd, chain: &[timeline::Step<'_>]) -> St
 
 fn stale(o: &StaleOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8> {
     use crate::stale::{self as st, Options};
+    let at = match &o.at {
+        None => dates::Timestamp::now(),
+        Some(s) => dates::parse_timestamp(s.trim()).ok_or_else(|| {
+            crate::Error::Query(format!(
+                "--at の「{s}」は OKF 0.3 §5 の時刻（2026-06-30T14:00:00Z・2026-06-30T23:00:00+09:00・2026-06-30）として読めない"
+            ))
+        })?,
+    };
+    let within_secs = match &o.within {
+        None => 0,
+        Some(s) => st::parse_within(s).ok_or_else(|| {
+            crate::Error::Query(format!(
+                "--within の「{s}」は期間（30d・12h・2w）として読めない"
+            ))
+        })?,
+    };
+    let cfg = cx.config;
+    let r = st::stale(
+        cx.bundle,
+        cfg,
+        &Options {
+            at,
+            within_secs,
+            paths: o.paths.clone(),
+            include_all: o.all,
+        },
+    )?;
+    let days = |a: i64, b: i64| (a - b).div_euclid(86_400);
+    if o.json {
+        use serde::Serialize;
+        #[derive(Serialize)]
+        struct Out<'a> {
+            at: String,
+            within: Option<&'a str>,
+            searched: usize,
+            excluded: usize,
+            exclude: &'a [String],
+            paths: &'a [String],
+            with_key: usize,
+            fresh: usize,
+            stale: Vec<JEntry<'a>>,
+            soon: Vec<JEntry<'a>>,
+            malformed: Vec<JEntry<'a>>,
+        }
+        #[derive(Serialize)]
+        struct JEntry<'a> {
+            rel: &'a str,
+            line: usize,
+            title: String,
+            stale_after: &'a str,
+            days: Option<i64>,
+        }
+        let list = |kind| {
+            r.of(kind)
+                .map(|e| JEntry {
+                    rel: &e.page.rel,
+                    line: e.line,
+                    title: e.page.title(),
+                    stale_after: &e.value,
+                    days: match e.state {
+                        st::State::Stale(t) => Some(days(r.at.secs, t.secs)),
+                        st::State::Soon(t) => Some(days(t.secs, r.at.secs)),
+                        _ => None,
+                    },
+                })
+                .collect::<Vec<_>>()
+        };
+        let v = Out {
+            at: r.at.to_utc_string(),
+            within: o.within.as_deref(),
+            searched: r.searched,
+            excluded: r.excluded,
+            exclude: if r.excluded > 0 {
+                &cfg.search.exclude
+            } else {
+                &[]
+            },
+            paths: &o.paths,
+            with_key: r.entries.len(),
+            fresh: r.count("fresh"),
+            stale: list("stale"),
+            soon: list("soon"),
+            malformed: list("malformed"),
+        };
+        let _ = serde_json::to_writer(&mut *out, &v);
+        let _ = writeln!(out);
+        return Ok(0);
+    }
+    let mut head = format!(
+        "# stale: stale_after のあるページ {}・切れた {}",
+        r.entries.len(),
+        r.count("stale")
+    );
+    if let Some(w) = &o.within {
+        head.push_str(&format!("・まもなく {}（{w} 以内）", r.count("soon")));
+    }
+    head.push_str(&format!(
+        "・書式の誤り {}（時点 {}）",
+        r.count("malformed"),
+        r.at.to_utc_string()
+    ));
+    let _ = writeln!(out, "{head}");
+    let mut summary = format!("# 見たページ {}", r.searched);
+    if !o.paths.is_empty() {
+        summary.push_str(&format!("（--path {} のページだけ）", o.paths.join(", ")));
+    }
+    if r.excluded > 0 {
+        summary.push_str(&format!(
+            "、除外 {}: {} — --all で含める",
+            r.excluded,
+            cfg.search.exclude.join(", ")
+        ));
+    }
+    let _ = writeln!(out, "{summary}");
+    let item = |e: &st::Entry<'_>, note: String| {
+        format!(
+            "{}:{}｜{}｜{}: {}{note}",
+            e.page.rel,
+            e.line,
+            snippet(&e.page.title(), RANGE_SNIPPET),
+            st::KEY,
+            e.value
+        )
+    };
+    if r.count("stale") > 0 {
+        let _ = writeln!(
+            out,
+            "## 切れた（stale_after を過ぎた。誤りという意味ではなく、もう一度確かめる。期限の古い順）"
+        );
+        for e in r.of("stale") {
+            if let st::State::Stale(t) = e.state {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    item(e, format!("（{} 日前）", days(r.at.secs, t.secs)))
+                );
+            }
+        }
+    }
+    if r.count("soon") > 0 {
+        let _ = writeln!(out, "## まもなく切れる（期限の早い順）");
+        for e in r.of("soon") {
+            if let st::State::Soon(t) = e.state {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    item(e, format!("（あと {} 日）", days(t.secs, r.at.secs)))
+                );
+            }
+        }
+    }
+    if r.count("malformed") > 0 {
+        let _ = writeln!(
+            out,
+            "## 書式の誤り（読めない値は新しいものとして扱わない。2026-06-30T00:00:00Z のようなオフセットつきの日時か、2026-06-30 で書き直す）"
+        );
+        for e in r.of("malformed") {
+            let _ = writeln!(out, "{}", item(e, String::new()));
+        }
+    }
+    let _ = writeln!(
+        out,
+        "# 判定はしない。中身を確かめ、まだ正しければ stale_after を先に延ばす（違っていれば直す）"
+    );
+    Ok(0)
+}
+
+fn drift(o: &DriftOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8> {
+    use crate::drift::{self as st, Options};
     let min_score = match &o.min_score {
         None => None,
         Some(s) => match s.trim().parse::<f64>() {
@@ -1406,7 +1614,7 @@ fn stale(o: &StaleOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8>
         },
     };
     let cfg = cx.config;
-    let r = st::stale(
+    let r = st::drift(
         cx.bundle,
         cfg,
         &Options {
@@ -1415,20 +1623,20 @@ fn stale(o: &StaleOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8>
             min_score,
         },
     )?;
-    let max = o.max.unwrap_or(cfg.stale.max);
+    let max = o.max.unwrap_or(cfg.drift.max);
     let shown = if max == 0 {
         r.candidates.len()
     } else {
         r.candidates.len().min(max)
     };
     if o.json {
-        print_stale_json(&r, cfg, &o.paths, shown, out);
+        print_drift_json(&r, cfg, &o.paths, shown, out);
         return Ok(0);
     }
     let problems: Vec<&st::Mark<'_>> = r.problems().collect();
     let _ = writeln!(
         out,
-        "# stale: 印の行 {}（連鎖の不備 {}）・候補 {}（似ている度合い {:.2} 以上）",
+        "# drift: 印の行 {}（連鎖の不備 {}）・候補 {}（似ている度合い {:.2} 以上）",
         r.marks.len(),
         problems.len(),
         r.candidates.len(),
@@ -1527,9 +1735,9 @@ fn stale(o: &StaleOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8>
     Ok(0)
 }
 
-/// stale の結果を 1 行の JSON で出す。書式は README の「stale の JSON」。
-fn print_stale_json(
-    r: &crate::stale::StaleResult<'_>,
+/// drift の結果を 1 行の JSON で出す。書式は README の「drift の JSON」。
+fn print_drift_json(
+    r: &crate::drift::DriftResult<'_>,
     cfg: &Config,
     paths: &[String],
     shown: usize,

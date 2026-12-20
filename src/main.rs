@@ -121,10 +121,29 @@ enum Command {
         #[arg(long, value_name = "N")]
         timeline: Option<usize>,
     },
+    /// stale_after（OKF 0.3 §5.5）を過ぎたページを探す。stale は「もう一度確かめる」の意味で、誤りではない。
+    /// 読めない stale_after は書式の誤りとして出す（新しいものとしては扱わない）。
+    Stale {
+        /// 設定の exclude を無視してすべてのページを見る。
+        #[arg(long)]
+        all: bool,
+        /// 結果を 1 行の JSON で出す（プログラム用）。
+        #[arg(long)]
+        json: bool,
+        /// この glob に当たるページだけを見る（複数可。exclude に当たるページも含める）。
+        #[arg(long = "path", value_name = "GLOB")]
+        paths: Vec<String>,
+        /// 調べる時点（例: 2027-01-01・2027-01-01T09:00:00+09:00。省略時は今）。
+        #[arg(long, value_name = "TIME")]
+        at: Option<String>,
+        /// この期間のうちに切れるページも出す（例: 30d・12h・2w）。
+        #[arg(long, value_name = "PERIOD")]
+        within: Option<String>,
+    },
     /// 最新の結論に追いついていない記述の候補を探す。変更の印（[search.timeline] superseded）の行ごとに、
     /// 同じ出典を引いていて中身が似ている、印のない行を返す。判定はしない（古いままかは読んで決める）。
     /// 変更の印から最新の行までたどれない印の行（連鎖の不備）も返す。
-    Stale {
+    Drift {
         /// 設定の exclude を無視してすべてのページを見る。
         #[arg(long)]
         all: bool,
@@ -135,10 +154,10 @@ enum Command {
         /// 印の行はバンドル全体から集める。
         #[arg(long = "path", value_name = "GLOB")]
         paths: Vec<String>,
-        /// 候補にする、印の行と似ている度合い（0〜1）の下限（省略時は設定の [stale] min_score）。
+        /// 候補にする、印の行と似ている度合い（0〜1）の下限（省略時は設定の [drift] min_score）。
         #[arg(long, value_name = "X")]
         min_score: Option<String>,
-        /// 出す候補の数の上限（省略時は設定の [stale] max。0 は無制限）。
+        /// 出す候補の数の上限（省略時は設定の [drift] max。0 は無制限）。
         #[arg(short = 'n', long, value_name = "N")]
         max: Option<usize>,
     },
@@ -297,10 +316,25 @@ fn run(cli: Cli) -> okfast::Result<ExitCode> {
             all,
             json,
             paths,
-            min_score,
-            max,
+            at,
+            within,
         } => command::Command::Stale {
             opts: command::StaleOptions {
+                all: *all,
+                json: *json,
+                paths: paths.clone(),
+                at: at.clone(),
+                within: within.clone(),
+            },
+        },
+        Command::Drift {
+            all,
+            json,
+            paths,
+            min_score,
+            max,
+        } => command::Command::Drift {
+            opts: command::DriftOptions {
                 all: *all,
                 json: *json,
                 paths: paths.clone(),

@@ -140,7 +140,7 @@ pub fn check(bundle: &Bundle, config: &Config, config_path: Option<&Path>) -> Re
     check_dictionary(&dict, config, &mut report);
     check_search(bundle, config, &mut report)?;
     check_search_ranges(bundle, config, &mut report)?;
-    check_stale(config, &mut report);
+    check_drift(config, &mut report);
     Ok(report)
 }
 
@@ -882,19 +882,19 @@ fn check_search_ranges(bundle: &Bundle, config: &Config, report: &mut Report) ->
     Ok(())
 }
 
-/// `[stale]`（既定から変えたときだけ）。
-fn check_stale(config: &Config, report: &mut Report) {
-    let st = &config.stale;
-    let def = crate::config::StaleConfig::default();
+/// `[drift]`（既定から変えたときだけ）。
+fn check_drift(config: &Config, report: &mut Report) {
+    let st = &config.drift;
+    let def = crate::config::DriftConfig::default();
     if st.min_score == def.min_score && st.max == def.max {
         return;
     }
     let mut s = SectionBuilder::new(format!(
-        "[stale] min_score = {}・max = {}",
+        "[drift] min_score = {}・max = {}",
         st.min_score, st.max
     ));
     if config.search.timeline.superseded.is_empty() {
-        s.warn("[search.timeline] superseded がないので、okfast stale は候補を探さない");
+        s.warn("[search.timeline] superseded がないので、okfast drift は候補を探さない");
     }
     if st.min_score < 0.2 {
         s.info(format!(

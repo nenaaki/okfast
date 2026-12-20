@@ -1,489 +1,210 @@
-//! 最新の結論に追いついていない記述の候補（`okfast stale`）。
+//! `stale_after`（OKF 0.3 §5.5）を過ぎたページ（`okfast stale`）。
 //!
-//! 同じ結論が複数のページに写されたあと、結論が変わって一部にだけ変更の印が付いたとき、印の付いていない
-//! 写しを候補として返す。**判定はしない**（本当に古いままかは AI か人が決める）。
-//!
-//! - 印の行（`[search.timeline] superseded` に当たる行）ごとに、次の 3 つがそろった行を候補にする
-//!   1. 同じ出典を引いている: 印の行と同じページの行、印の行のページへのリンクがある行、印の行と同じ
-//!      出典（リンク先のページ・脚注の定義の本文、または脚注の id と定義の中の日付）を引いている行、
-//!      印の行が出典として引いているページの行、印の行と同じ日付の行（同じ日の出来事）。印の行の変更先
-//!      （連鎖でたどったページ）は出典に数えない
-//!   2. 中身が似ている: 印の行との文字の 2-gram の重なり（Dice 係数。リンクは表示の文字ごと除く）が
-//!      `[stale] min_score` 以上
-//!   3. 印がない
-//! - さらに、日付が変更先の日付より前の行に絞る（変更先の日付が読めなければ、印の行の日付以前。日付が
-//!   取れない行は絞らない）
-//! - 1 つの行が複数の印の行に似ていれば、いちばん似ている印の行を理由にする
-//! - 並びは、種類の付いた行が先、その中で点の高い順
-//! - 連鎖の不備（変更先へのリンクがない・リンク先に行がない・リンク切れ・途中で切れた・輪）も返す
+//! - ページが stale なのは `now >= stale_after` のとき。stale は「中身をもう一度確かめる必要がある」の意味で、
+//!   誤りという意味ではない
+//! - 鮮度は `stale_after` だけから決める（§5.5 の SHOULD）。本文や `generated.at` から推測した候補は
+//!   `okfast drift` が出す
+//! - 読めない値（§5 の書式でないもの）は、新しいものとして扱わない（§5.5 の MUST NOT）。書式の誤りとして別に出す
+//! - null・空の値はキーがないのと同じ（§11.2）
 
-use crate::bundle::{self, Bundle, Page};
+use crate::bundle::{Bundle, Page};
 use crate::config::Config;
-use crate::dates::{self, Date};
+use crate::dates::{Timestamp, parse_timestamp};
 use crate::error::Result;
-use crate::markdown::{footnote_def, link_targets};
-use crate::sections::heading_of;
 use crate::selector::compile_globset;
-use crate::timeline::{self, ChainEnd, Step};
-use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use yaml_rust2::Yaml;
+
+/// frontmatter のキー。
+pub const KEY: &str = "stale_after";
 
 /// stale の指定。
-#[derive(Debug, Clone, Default)]
-pub struct Options {
-    /// 除外を無視してすべてのページを見る。
-    pub include_all: bool,
-    /// 空でなければ、この glob に当たるページの行だけを候補にする（印の行はバンドル全体から集める）。
-    pub paths: Vec<String>,
-    /// 似ている度合いの下限（`None` なら設定の `[stale] min_score`）。
-    pub min_score: Option<f64>,
-}
-
-/// 印の行。
 #[derive(Debug, Clone)]
-pub struct Mark<'a> {
-    /// ページの相対パス。
-    pub rel: &'a str,
-    /// ファイル上の行番号（1 始まり）。
-    pub line: usize,
-    /// 行の日付。
-    pub date: Option<Date>,
-    /// 変更先の日付（印の `{date}`）。
-    pub changed: Option<Date>,
-    /// 行の内容。
-    pub text: &'a str,
-    /// たどった変更先。
-    pub chain: Vec<Step<'a>>,
-    /// たどるのを止めた理由。
-    pub end: ChainEnd,
+pub struct Options {
+    /// どの時点で調べるか。
+    pub at: Timestamp,
+    /// 0 より大きければ、`at` からこの秒数のうちに切れるページも出す。
+    pub within_secs: i64,
+    /// 空でなければ、この glob に当たるページだけを見る（`exclude` に当たるページも含める）。
+    pub paths: Vec<String>,
+    /// `[search] exclude` を無視する。
+    pub include_all: bool,
 }
 
-impl Mark<'_> {
-    /// 最新の行（印のない行に着いたときだけ）。
-    pub fn latest(&self) -> Option<&Step<'_>> {
-        if self.end == ChainEnd::Latest {
-            self.chain.last()
-        } else {
-            None
+/// ページの `stale_after` の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// `at >= stale_after`。
+    Stale(Timestamp),
+    /// まだ切れていないが、`within_secs` のうちに切れる。
+    Soon(Timestamp),
+    /// まだ切れていない。
+    Fresh(Timestamp),
+    /// §5 の書式で読めない。新しいものとしては扱わない。
+    Malformed,
+}
+
+impl State {
+    /// JSON の `state` の値。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Stale(_) => "stale",
+            State::Soon(_) => "soon",
+            State::Fresh(_) => "fresh",
+            State::Malformed => "malformed",
         }
+    }
+
+    /// 新しいものとして扱ってよいか（切れていない、かつ読めた）。
+    pub fn is_fresh(self) -> bool {
+        matches!(self, State::Fresh(_) | State::Soon(_))
     }
 }
 
-/// 候補の行。
+/// `stale_after` を持つ 1 ページ。
 #[derive(Debug, Clone)]
-pub struct Candidate<'a> {
-    /// ページの相対パス。
-    pub rel: &'a str,
-    /// ファイル上の行番号（1 始まり）。
+pub struct Entry<'a> {
+    /// ページ。
+    pub page: &'a Page,
+    /// `stale_after: ` の行（ファイル上の行番号。見つからなければ 1）。
     pub line: usize,
-    /// 行の日付。
-    pub date: Option<Date>,
-    /// 行の種類。
-    pub kind: Option<&'a str>,
-    /// 行の内容。
-    pub text: &'a str,
-    /// 似ている度合い（0〜1）。
-    pub score: f64,
-    /// いちばん似ている印の行（[`StaleResult::marks`] の添え字）。
-    pub mark: usize,
+    /// 書かれたままの値（スカラーでなければ YAML の種類の名前）。
+    pub value: String,
+    /// 状態。
+    pub state: State,
 }
 
 /// stale の結果。
 #[derive(Debug, Clone)]
 pub struct StaleResult<'a> {
-    /// 印の行（パス・行の順）。
-    pub marks: Vec<Mark<'a>>,
-    /// 候補（種類の付いた行が先、点の高い順）。
-    pub candidates: Vec<Candidate<'a>>,
+    /// 調べた時点。
+    pub at: Timestamp,
+    /// まもなく切れるとみなす秒数（0 は出さない）。
+    pub within_secs: i64,
     /// 見たページの数。
     pub searched: usize,
-    /// 除外したページの数。
+    /// `[search] exclude` で除いたページの数。
     pub excluded: usize,
-    /// 使った下限。
-    pub min_score: f64,
+    /// `stale_after` を持つページ（見たページのうち）。順は、切れた・まもなく（古い期限が先）、書式の誤り、
+    /// 新しいもの（期限の早い順）。同じ期限ならパス順。
+    pub entries: Vec<Entry<'a>>,
 }
 
-impl StaleResult<'_> {
-    /// 連鎖の不備のある印の行（最新に着かなかったもの）。
-    pub fn problems(&self) -> impl Iterator<Item = &Mark<'_>> {
-        self.marks.iter().filter(|m| m.end != ChainEnd::Latest)
+impl<'a> StaleResult<'a> {
+    /// 指定した種類の項目。
+    pub fn of(&self, kind: &'static str) -> impl Iterator<Item = &Entry<'a>> {
+        self.entries
+            .iter()
+            .filter(move |e| e.state.as_str() == kind)
+    }
+
+    /// 指定した種類の数。
+    pub fn count(&self, kind: &'static str) -> usize {
+        self.of(kind).count()
     }
 }
 
-/// 出典の鍵（リンク先のページ・脚注の定義の本文・脚注の id と日付）のハッシュ値。
-type Key = u64;
-
-fn key_of(tag: u8, parts: &[&str]) -> Key {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    tag.hash(&mut h);
-    for p in parts {
-        p.hash(&mut h);
-    }
-    h.finish()
-}
-
-/// ページの鍵（そのページへのリンク、そのページの行）。
-fn page_key(rel: &str) -> Key {
-    key_of(b'p', &[rel])
-}
-
-/// ページの脚注の定義（id → 鍵: 本文・id と日付・本文の中のページへのリンク）。
-fn footnotes(page: &Page) -> HashMap<&str, Vec<Key>> {
-    let mut out = HashMap::new();
-    if !page.body().contains("[^") {
-        return out;
-    }
-    for (_, line) in page.body_lines() {
-        let Some((id, body)) = footnote_def(line) else {
-            continue;
-        };
-        let mut keys = Vec::new();
-        // 本文は空白の違いを無視する
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        b'n'.hash(&mut h);
-        let mut any = false;
-        for tok in body.split_whitespace() {
-            tok.hash(&mut h);
-            any = true;
-        }
-        if any {
-            keys.push(h.finish());
-        }
-        // 同じ出典でも、ページごとに定義の書き方が違うことがある。id と定義の中の日付が同じなら
-        // 同じ出典とみなす（`[^1]` のような番号がぶつからないよう、日付のない定義は使わない）
-        if let Some(d) = dates::newest_in(body) {
-            keys.push(key_of(b'f', &[id, &d.to_string()]));
-        }
-        if body.contains("](") {
-            keys.extend(
-                link_targets(body, &page.rel)
-                    .iter()
-                    .filter(|l| bundle::is_page_path(l))
-                    .map(|l| page_key(l)),
-            );
-        }
-        out.insert(id, keys);
-    }
-    out
-}
-
-/// 行の出典の鍵（行の中のページへのリンクと、参照している脚注の定義）。
-fn source_keys(text: &str, rel: &str, notes: &HashMap<&str, Vec<Key>>) -> Vec<Key> {
-    let mut keys: Vec<Key> = Vec::new();
-    if text.contains("](") {
-        keys.extend(
-            link_targets(text, rel)
-                .iter()
-                .filter(|l| bundle::is_page_path(l))
-                .map(|l| page_key(l)),
-        );
-    }
-    if !notes.is_empty() {
-        for id in footnote_refs(text) {
-            if let Some(k) = notes.get(id) {
-                keys.extend_from_slice(k);
-            }
-        }
-    }
-    keys.sort_unstable();
-    keys.dedup();
-    keys
-}
-
-/// 行の中の脚注の参照 `[^id]` の id。
-fn footnote_refs(line: &str) -> impl Iterator<Item = &str> {
-    let mut rest = line;
-    std::iter::from_fn(move || {
-        let i = rest.find("[^")?;
-        let after = &rest[i + 2..];
-        let j = after.find(']')?;
-        rest = &after[j + 1..];
-        Some(&after[..j])
+/// ページの `stale_after` の状態を `at` の時点で調べる。キーがない（空の値を含む）なら `None`。
+pub fn page_state(page: &Page, at: Timestamp, within_secs: i64) -> Option<State> {
+    let v = page.frontmatter().get(KEY)?;
+    Some(match v {
+        Yaml::String(s) => match parse_timestamp(s) {
+            Some(t) if at >= t => State::Stale(t),
+            Some(t) if within_secs > 0 && t.secs - at.secs <= within_secs => State::Soon(t),
+            Some(t) => State::Fresh(t),
+            None => State::Malformed,
+        },
+        _ => State::Malformed,
     })
 }
 
-/// 印のない行（候補になりうる行）。
-struct Line<'a> {
-    page: &'a Page,
-    /// 本文の中の行（0 始まり）。
-    i: usize,
-    line: usize,
-    date: Option<Date>,
-    text: &'a str,
-    keys: Vec<Key>,
-}
-
-/// 1 ページを走査した結果。
-struct Scanned<'a> {
-    marks: Vec<(Mark<'a>, Vec<Key>)>,
-    lines: Vec<Line<'a>>,
-}
-
-/// 似ている度合いを測る文字の 2-gram。リンク `[表示](行き先)` は表示の文字ごと除く（変更先へのリンクの
-/// 題名や、関連ページの一覧の行が、中身として似ているとみなされないように）。リンクのない行は、検索用に
-/// 正規化済みの本文を使う。
-fn line_grams(page: &Page, i: usize, text: &str) -> Vec<u64> {
-    if text.contains("](") {
-        return timeline::grams(&strip_links(text));
-    }
-    let ix = page.text_index();
-    let (s, e) = ix.folded_line_range(i);
-    timeline::grams_folded(&ix.folded()[s..e])
-}
-
-/// バンドルから、最新の結論に追いついていない記述の候補を探す。
-pub fn stale<'a>(bundle: &'a Bundle, config: &'a Config, opt: &Options) -> Result<StaleResult<'a>> {
-    let cfg = &config.search;
-    let tl = &cfg.timeline;
-    let min_score = opt.min_score.unwrap_or(config.stale.min_score);
-    let exclude = compile_globset(&cfg.exclude)?;
+/// `stale_after` を持つページを調べる。
+pub fn stale<'a>(bundle: &'a Bundle, config: &Config, opt: &Options) -> Result<StaleResult<'a>> {
+    let exclude = compile_globset(&config.search.exclude)?;
     let paths = compile_globset(&opt.paths)?;
-    let sources = cfg.recent.sources();
-    let pages: Vec<&'a Page> = bundle
+    let pages: Vec<&Page> = bundle
         .pages
         .iter()
         .map(|p| &**p)
-        .filter(|p| opt.include_all || !exclude.is_match(&p.rel))
+        .filter(|p| {
+            if opt.paths.is_empty() {
+                opt.include_all || !exclude.is_match(&p.rel)
+            } else {
+                paths.is_match(&p.rel)
+            }
+        })
         .collect();
     let searched = pages.len();
-    let excluded = bundle.pages.len() - searched;
-    let empty = |marks| StaleResult {
-        marks,
-        candidates: Vec::new(),
-        searched,
-        excluded,
-        min_score,
+    let excluded = if opt.paths.is_empty() {
+        bundle.pages.len() - searched
+    } else {
+        0
     };
-    if tl.superseded.is_empty() {
-        return Ok(empty(Vec::new()));
-    }
-
-    // ページごとに、印の行と、印のない行（候補の範囲のページだけ）を集める
-    let scanned: Vec<Scanned<'a>> = pages
-        .par_iter()
-        .map(|&page| {
-            let rel = page.rel.as_str();
-            let in_scope = opt.paths.is_empty() || paths.is_match(rel);
-            let line_dates = (!sources.is_empty())
-                .then(|| dates::cached_line_dates(page, &sources, &cfg.recent.table_columns));
-            let base = dates::generated_at(page);
-            let notes = footnotes(page);
-            let first = page.body_line();
-            let ix = page.text_index();
-            let body = page.body();
-            let mut out = Scanned {
-                marks: Vec::new(),
-                lines: Vec::new(),
-            };
-            for i in 0..ix.lines() {
-                let text = ix.line(body, i);
-                if !timeline::is_entry_line(text) || heading_of(text).is_some() {
-                    continue;
-                }
-                let line = first + i;
-                let date = line_dates.as_ref().and_then(|d| d[i]);
-                if let Some(changed) = timeline::mark_date(tl, text, base.or(date)) {
-                    let kind = timeline::kind_of(tl, text);
-                    let (chain, end) =
-                        timeline::follow(bundle, cfg, (rel, line, text), kind, changed);
-                    let mark = Mark {
-                        rel,
-                        line,
-                        date,
-                        changed,
-                        text,
-                        chain,
-                        end,
-                    };
-                    out.marks.push((mark, source_keys(text, rel, &notes)));
-                } else if in_scope {
-                    out.lines.push(Line {
-                        page,
-                        i,
-                        line,
-                        date,
-                        text,
-                        keys: source_keys(text, rel, &notes),
-                    });
-                }
-            }
-            out
-        })
-        .collect();
-
-    let mut marks: Vec<Mark<'a>> = Vec::new();
-    let mut mark_keys: Vec<Vec<Key>> = Vec::new();
-    let mut lines: Vec<Line<'a>> = Vec::new();
-    for s in scanned {
-        for (m, k) in s.marks {
-            marks.push(m);
-            mark_keys.push(k);
-        }
-        lines.extend(s.lines);
-    }
-    if marks.is_empty() {
-        return Ok(empty(marks));
-    }
-    // 出典の鍵・ページ・日付 → 印のない行（lines の添え字）
-    let mut by_key: HashMap<Key, Vec<usize>> = HashMap::new();
-    let mut by_page: HashMap<Key, Vec<usize>> = HashMap::new();
-    let mut by_date: HashMap<Date, Vec<usize>> = HashMap::new();
-    for (k, l) in lines.iter().enumerate() {
-        for &key in &l.keys {
-            by_key.entry(key).or_default().push(k);
-        }
-        by_page.entry(page_key(&l.page.rel)).or_default().push(k);
-        if let Some(d) = l.date {
-            by_date.entry(d).or_default().push(k);
-        }
-    }
-
-    // 印の行ごとに、同じ出典の行を集める
-    let pools: Vec<Vec<usize>> = marks
-        .iter()
-        .zip(&mark_keys)
-        .map(|(m, keys)| {
-            // 変更先（連鎖でたどったページ）は出典に数えない
-            let chain_pages: HashSet<Key> = m.chain.iter().map(|s| page_key(&s.rel)).collect();
-            let latest: Vec<(&str, usize)> = m
-                .chain
-                .iter()
-                .filter_map(|s| s.line.map(|l| (s.rel.as_ref(), l.line)))
-                .collect();
-            let own = page_key(m.rel);
-            let mut pool: HashSet<usize> = HashSet::new();
-            for key in keys.iter().chain(std::iter::once(&own)) {
-                if chain_pages.contains(key) {
-                    continue;
-                }
-                // その出典を引いている行と、その出典のページの行（会議の記録など）
-                for v in [by_key.get(key), by_page.get(key)].into_iter().flatten() {
-                    pool.extend(v.iter().copied());
-                }
-            }
-            // 印の行と同じ日付の行（同じ日の出来事。会議の記録の行は脚注を持たないことが多い）
-            if let Some(v) = m.date.and_then(|d| by_date.get(&d)) {
-                pool.extend(v.iter().copied());
-            }
-            let mut pool: Vec<usize> = pool
-                .into_iter()
-                .filter(|&k| {
-                    let l = &lines[k];
-                    if latest.contains(&(l.page.rel.as_str(), l.line)) {
-                        return false;
-                    }
-                    // 日付: 変更先の日付より前（読めなければ印の行の日付以前）。日付のない行は絞らない
-                    match (l.date, m.changed, m.date) {
-                        (Some(d), Some(c), _) => d < c,
-                        (Some(d), None, Some(md)) => d <= md,
-                        _ => true,
-                    }
-                })
-                .collect();
-            pool.sort_unstable();
-            pool
-        })
-        .collect();
-
-    // 2-gram は、どれかの印の行の候補になった行だけ作る
-    let mut need: Vec<usize> = pools.iter().flatten().copied().collect();
-    need.sort_unstable();
-    need.dedup();
-    let gram_of: HashMap<usize, Vec<u64>> = need
-        .par_iter()
-        .map(|&k| {
-            let l = &lines[k];
-            (k, line_grams(l.page, l.i, l.text))
-        })
-        .collect();
-
-    // 点を付け、行ごとにいちばん似ている印の行を残す
-    let scored: Vec<Vec<(usize, f64)>> = marks
-        .par_iter()
-        .zip(&pools)
-        .map(|(m, pool)| {
-            let origin = timeline::grams(&strip_links(m.text));
-            pool.iter()
-                .filter_map(|k| {
-                    let s = timeline::dice(&origin, &gram_of[k]);
-                    (s >= min_score).then_some((*k, s))
-                })
-                .collect()
-        })
-        .collect();
-    let mut best: HashMap<usize, (f64, usize)> = HashMap::new();
-    for (mi, v) in scored.iter().enumerate() {
-        for &(k, s) in v {
-            let e = best.entry(k).or_insert((s, mi));
-            if s > e.0 {
-                *e = (s, mi);
-            }
-        }
-    }
-
-    let mut candidates: Vec<Candidate<'a>> = best
+    let mut entries: Vec<Entry<'a>> = pages
         .into_iter()
-        .map(|(k, (score, mark))| {
-            let l = &lines[k];
-            Candidate {
-                rel: l.page.rel.as_str(),
-                line: l.line,
-                date: l.date,
-                kind: timeline::kind_of(tl, l.text),
-                text: l.text,
-                score,
-                mark,
-            }
+        .filter_map(|page| {
+            let state = page_state(page, opt.at, opt.within_secs)?;
+            Some(Entry {
+                page,
+                line: key_line(page),
+                value: raw_value(page),
+                state,
+            })
         })
         .collect();
-    candidates.sort_by(|a, b| {
-        b.kind
-            .is_some()
-            .cmp(&a.kind.is_some())
-            .then(b.score.total_cmp(&a.score))
-            .then(a.rel.cmp(b.rel))
-            .then(a.line.cmp(&b.line))
+    let rank = |s: State| match s {
+        State::Stale(t) | State::Soon(t) => (0, Some(t)),
+        State::Malformed => (1, None),
+        State::Fresh(t) => (2, Some(t)),
+    };
+    entries.sort_by(|a, b| {
+        rank(a.state)
+            .cmp(&rank(b.state))
+            .then_with(|| a.page.rel.cmp(&b.page.rel))
     });
     Ok(StaleResult {
-        marks,
-        candidates,
+        at: opt.at,
+        within_secs: opt.within_secs,
         searched,
         excluded,
-        min_score,
+        entries,
     })
 }
 
-/// リンク `[表示](行き先)` を丸ごと除く。脚注の参照 `[^id]` は残す（[`timeline::grams`] が除く）。
-fn strip_links(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.contains("](") {
-        return std::borrow::Cow::Borrowed(s);
+/// frontmatter の中の `stale_after:` の行番号。
+fn key_line(page: &Page) -> usize {
+    page.text()
+        .lines()
+        .take(page.body_line().saturating_sub(1))
+        .position(|l| {
+            l.strip_prefix(KEY)
+                .is_some_and(|r| r.trim_start().starts_with(':'))
+        })
+        .map_or(1, |i| i + 1)
+}
+
+fn raw_value(page: &Page) -> String {
+    match page.frontmatter().get(KEY) {
+        Some(Yaml::String(s)) | Some(Yaml::Real(s)) => s.clone(),
+        Some(Yaml::Integer(i)) => i.to_string(),
+        Some(Yaml::Boolean(b)) => b.to_string(),
+        Some(Yaml::Array(_)) => "（リスト）".to_string(),
+        Some(Yaml::Hash(_)) => "（マッピング）".to_string(),
+        _ => String::new(),
     }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(open) = rest.find('[') {
-        let after_open = &rest[open + 1..];
-        let link = after_open.find("](").and_then(|close| {
-            // `[` と `](` の間に別の `[` がなければリンクとみなす
-            if after_open[..close].contains('[') {
-                return None;
-            }
-            let after = &after_open[close + 2..];
-            after.find(')').map(|end| close + 2 + end + 1)
-        });
-        match link {
-            Some(consumed) => {
-                out.push_str(&rest[..open]);
-                rest = &after_open[consumed..];
-            }
-            None => {
-                out.push_str(&rest[..=open]);
-                rest = after_open;
-            }
-        }
-    }
-    out.push_str(rest);
-    std::borrow::Cow::Owned(out)
+}
+
+/// `--within` の値（`30d`・`12h`・`2w`）を秒にする。
+pub fn parse_within(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (n, unit) = s.split_at(s.len().checked_sub(1)?);
+    let n: i64 = n.parse().ok().filter(|n| *n >= 0)?;
+    let k = match unit {
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 7 * 86_400,
+        _ => return None,
+    };
+    n.checked_mul(k)
 }
 
 #[cfg(test)]
@@ -491,27 +212,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_links_and_reads_footnote_refs() {
-        assert_eq!(
-            strip_links("据え置き（→ [3/16 の結論](/m/0316.md)）[^m1] と [x] の後"),
-            "据え置き（→ ）[^m1] と [x] の後"
-        );
-        assert!(matches!(
-            strip_links("リンクなし[^a]"),
-            std::borrow::Cow::Borrowed(_)
-        ));
-        let ids: Vec<&str> = footnote_refs("a[^m0703] b[^d1]c").collect();
-        assert_eq!(ids, vec!["m0703", "d1"]);
-    }
-
-    #[test]
-    fn grams_from_index_match_folded_text() {
-        // リンクのない行は、検索用の正規化済みの本文から作っても同じ 2-gram になる
-        let b = crate::textindex::TextIndex::build("Ｗｉｄｇｅｔ の価格[^m1] は据え置き\n");
-        let (s, e) = b.folded_line_range(0);
-        assert_eq!(
-            timeline::grams_folded(&b.folded()[s..e]),
-            timeline::grams("Ｗｉｄｇｅｔ の価格[^m1] は据え置き")
-        );
+    fn within() {
+        assert_eq!(parse_within("30d"), Some(30 * 86_400));
+        assert_eq!(parse_within("12h"), Some(12 * 3600));
+        assert_eq!(parse_within("2w"), Some(14 * 86_400));
+        assert_eq!(parse_within("0d"), Some(0));
+        for bad in ["", "d", "30", "-1d", "1.5d", "3m"] {
+            assert_eq!(parse_within(bad), None, "{bad}");
+        }
     }
 }

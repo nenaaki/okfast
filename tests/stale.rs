@@ -1,202 +1,250 @@
-//! `okfast stale`: 最新の結論に追いついていない記述の候補と、連鎖の不備（tests/fixtures/stale）。
+//! `okfast stale`: `stale_after`（OKF 0.3 §5.5）を過ぎたページと、書式の誤り。search の範囲の印。
 
 use okfast::aliases::Dictionary;
 use okfast::bundle::Bundle;
-use okfast::command::{self, Command, Context, StaleOptions};
+use okfast::command::{self, Command, Context, SearchOptions, StaleOptions};
 use okfast::config::Config;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-fn fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stale")
+fn bundle_dir(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("okfast-stale-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let page = |title: &str, extra: &str| {
+        format!("---\ntype: Note\ntitle: {title}\n{extra}---\n# {title}\nWidget の説明\n")
+    };
+    for (rel, text) in [
+        (
+            "a/past.md",
+            page("過ぎた", "stale_after: \"2026-09-23T00:00:00Z\"\n"),
+        ),
+        // 2026-12-31T23:00:00+09:00 = 2026-12-31T14:00:00Z
+        (
+            "a/offset.md",
+            page("オフセット", "stale_after: 2026-12-31T23:00:00+09:00\n"),
+        ),
+        ("a/date.md", page("日付だけ", "stale_after: 2027-01-01\n")),
+        (
+            "a/far.md",
+            page("先", "stale_after: \"2028-01-01T00:00:00Z\"\n"),
+        ),
+        ("a/bad.md", page("書式の誤り", "stale_after: 2026/09/23\n")),
+        (
+            "a/nooffset.md",
+            page("オフセットなし", "stale_after: 2026-09-23T00:00:00\n"),
+        ),
+        ("a/number.md", page("数", "stale_after: 20260923\n")),
+        ("a/empty.md", page("空", "stale_after: \"\"\n")),
+        ("a/null.md", page("null", "stale_after:\n")),
+        ("a/none.md", page("なし", "")),
+        ("raw/old.md", page("除外", "stale_after: 2020-01-01\n")),
+    ] {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    root
 }
 
-fn run_with(config: &Config, opts: StaleOptions) -> (u8, String) {
-    let bundle = Bundle::load(&fixture()).unwrap();
+fn run(root: &Path, cmd: Command) -> (u8, String) {
+    let bundle = Bundle::load(root).unwrap();
+    let config = Config::parse("[search]\nexclude = [\"raw/**\"]\n", None).unwrap();
     let dict = Dictionary::build(&bundle, &config.aliases).unwrap();
     let cx = Context {
         bundle: &bundle,
         dict: &dict,
-        config,
+        config: &config,
         has_config: true,
     };
     let mut out = Vec::new();
-    let code = command::run(&Command::Stale { opts }, &cx, &mut out).unwrap();
+    let code = command::run(&cmd, &cx, &mut out).unwrap();
     (code, String::from_utf8(out).unwrap())
 }
 
-fn config() -> Config {
-    Config::discover(&fixture(), None).unwrap().0
+fn stale(root: &Path, opts: StaleOptions) -> (u8, String) {
+    run(root, Command::Stale { opts })
 }
 
-fn run(opts: StaleOptions) -> (u8, String) {
-    run_with(&config(), opts)
-}
-
-fn json(opts: StaleOptions) -> Value {
-    let (_, out) = run(StaleOptions { json: true, ..opts });
+fn json(root: &Path, opts: StaleOptions) -> Value {
+    let (_, out) = stale(root, StaleOptions { json: true, ..opts });
     serde_json::from_str(&out).unwrap()
 }
 
-fn rows(v: &Value) -> Vec<(String, u64)> {
-    v["candidates"]
+fn rels(v: &Value, key: &str) -> Vec<String> {
+    v[key]
         .as_array()
         .unwrap()
         .iter()
-        .map(|c| {
-            (
-                c["rel"].as_str().unwrap().to_string(),
-                c["line"].as_u64().unwrap(),
-            )
-        })
+        .map(|e| e["rel"].as_str().unwrap().to_string())
         .collect()
 }
 
 #[test]
-fn finds_unmarked_copies_of_a_changed_conclusion() {
-    let v = json(StaleOptions::default());
-    assert_eq!(v["marks"], 3);
-    // 会議の記録の行（印の行と同じ日付）と、脚注の書き方は違うが id と日付が同じ出典を引く行。
-    // 種類の付いた行が先。出典のつながりのない行（notes/other.md）と、変更より後の日付の行
-    // （meetings/0401.md。印の行のページへのリンクはある）は候補にしない
-    assert_eq!(
-        rows(&v),
-        vec![
-            ("meetings/0302.md".to_string(), 7),
-            ("notes/widget.md".to_string(), 7)
-        ]
-    );
-    let c = &v["candidates"][0];
-    assert_eq!(c["kind"], "conclusion");
-    assert_eq!(c["date"], "2026-03-02");
-    assert!(c["score"].as_f64().unwrap() > 0.7, "{c}");
-    assert_eq!(
-        c["superseded"],
-        serde_json::json!({
-            "rel": "decisions.md", "line": 9, "date": "2026-03-02", "changed": "2026-03-16",
-            "text": "| 3/2 | 【結論・3/16に変更】Widget Pro の価格は据え置き（→ [3/16 の結論](/meetings/0316.md)） | [^m0302] |"
-        })
-    );
-    assert_eq!(
-        c["latest"],
-        serde_json::json!({
-            "date": "2026-03-16", "rel": "meetings/0316.md", "line": 7, "kind": "conclusion",
-            "text": "【結論】Widget Pro の価格は 5% 上げる"
-        })
-    );
-    // 連鎖の不備: リンク切れと、リンクも同じページの変更先の日付の行もない印
-    assert_eq!(
-        v["problems"],
-        serde_json::json!([
-            {"rel": "decisions.md", "line": 10,
-             "text": "| 3/5 | 【結論・3/20に変更】Widget Pro の色は青（→ [3/20](/meetings/0320.md)） | - |",
-             "problem": "broken_link",
-             "chain": [{"date": "2026-03-20", "rel": "meetings/0320.md", "line": null}]},
-            {"rel": "decisions.md", "line": 11,
-             "text": "| 3/6 | 【結論・3/30に変更】Widget Pro の箱は白い紙で作る | - |",
-             "problem": "no_link", "chain": []}
-        ])
-    );
+fn stale_after_states() {
+    let root = bundle_dir("states");
+    let at = |s: &str| StaleOptions {
+        at: Some(s.into()),
+        ..StaleOptions::default()
+    };
 
-    let (code, text) = run(StaleOptions::default());
-    // 候補の有無で終了コードを変えない
-    assert_eq!(code, 0);
-    assert!(
-        text.starts_with("# stale: 印の行 3（連鎖の不備 2）・候補 2（似ている度合い 0.30 以上）\n"),
-        "{text}"
+    let v = json(&root, at("2026-12-31T13:59:59Z"));
+    assert_eq!(v["at"], "2026-12-31T13:59:59Z");
+    assert_eq!(rels(&v, "stale"), ["a/past.md"]);
+    assert_eq!(v["stale"][0]["days"], 99);
+    assert_eq!(v["stale"][0]["line"], 4);
+    assert_eq!(v["stale"][0]["title"], "過ぎた");
+    // 読めない値は新しいものとして扱わない。空・null はキーがないのと同じ
+    assert_eq!(
+        rels(&v, "malformed"),
+        ["a/bad.md", "a/nooffset.md", "a/number.md"]
     );
-    assert!(
-        text.contains("\nmeetings/0302.md:7｜conclusion｜【結論】Widget Pro の価格は据え置き｜0.77 ≒ decisions.md:9（2026-03-16 に変更）｜最新: meetings/0316.md:7（2026-03-16）「【結論】Widget Pro の価格は 5% 上げる」\n"),
-        "{text}"
+    assert_eq!(v["with_key"], 7);
+    assert_eq!(v["fresh"], 3);
+    assert_eq!(v["searched"], 10);
+    assert_eq!(v["excluded"], 1);
+    assert_eq!(v["exclude"][0], "raw/**");
+
+    // ちょうどその時刻で切れる（now >= stale_after）。オフセットは UTC に直して比べる
+    let v = json(&root, at("2026-12-31T23:00:00+09:00"));
+    assert_eq!(rels(&v, "stale"), ["a/past.md", "a/offset.md"]);
+    // 日付だけはその日の UTC の 0 時
+    let v = json(&root, at("2027-01-01T00:00:00Z"));
+    assert_eq!(rels(&v, "stale"), ["a/past.md", "a/offset.md", "a/date.md"]);
+    let v = json(&root, at("2027-01-01T08:59:59+09:00"));
+    assert_eq!(rels(&v, "stale"), ["a/past.md", "a/offset.md"]);
+
+    // まもなく切れる
+    let v = json(
+        &root,
+        StaleOptions {
+            within: Some("2d".into()),
+            ..at("2026-12-30T00:00:00Z")
+        },
     );
-    assert!(
-        text.contains("decisions.md:10｜| 3/5 | 【結論・3/20に変更】Widget Pro の色は青（→ [3/20](/meetings/0320.md)） | - |｜リンク先のページがない（meetings/0320.md）\n"),
-        "{text}"
+    assert_eq!(rels(&v, "soon"), ["a/offset.md", "a/date.md"]);
+    assert_eq!(v["soon"][0]["days"], 1);
+    assert_eq!(v["within"], "2d");
+
+    // --all・--path
+    let v = json(
+        &root,
+        StaleOptions {
+            all: true,
+            ..at("2026-12-31T00:00:00Z")
+        },
     );
-    assert!(
-        text.contains("decisions.md:11｜| 3/6 | 【結論・3/30に変更】Widget Pro の箱は白い紙で作る | - |｜変更先へのリンクがなく、同じページにも変更先の日付の行がない\n"),
-        "{text}"
+    assert_eq!(rels(&v, "stale"), ["raw/old.md", "a/past.md"]);
+    let v = json(
+        &root,
+        StaleOptions {
+            paths: vec!["raw/**".into()],
+            ..at("2026-12-31T00:00:00Z")
+        },
     );
+    assert_eq!(rels(&v, "stale"), ["raw/old.md"]);
+    assert_eq!(v["searched"], 1);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
-fn options_narrow_the_candidates() {
-    // --path は候補のページだけを絞る（印の行はバンドル全体から）
-    let v = json(StaleOptions {
-        paths: vec!["notes/**".into()],
-        ..StaleOptions::default()
-    });
-    assert_eq!(rows(&v), vec![("notes/widget.md".to_string(), 7)]);
-    assert_eq!(v["marks"], 3);
-    // 下限
-    let v = json(StaleOptions {
-        min_score: Some("0.75".into()),
-        ..StaleOptions::default()
-    });
-    assert_eq!(rows(&v), vec![("meetings/0302.md".to_string(), 7)]);
-    // 出す数の上限（合計は total_candidates）
-    let v = json(StaleOptions {
-        max: Some(1),
-        ..StaleOptions::default()
-    });
-    assert_eq!(v["candidates"].as_array().unwrap().len(), 1);
-    assert_eq!(v["total_candidates"], 2);
-    let (_, text) = run(StaleOptions {
-        max: Some(1),
-        ..StaleOptions::default()
-    });
-    assert!(text.contains("# ほかの候補 1（--max で増やす"), "{text}");
-    // 設定の下限
-    let mut cfg = config();
-    cfg.stale.min_score = 0.75;
-    let (_, out) = run_with(
-        &cfg,
+fn text_output() {
+    let root = bundle_dir("text");
+    let (code, text) = stale(
+        &root,
         StaleOptions {
-            json: true,
+            at: Some("2026-12-30T00:00:00Z".into()),
+            within: Some("2d".into()),
             ..StaleOptions::default()
         },
     );
-    let v: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v["min_score"], 0.75);
-    assert_eq!(v["total_candidates"], 1);
+    assert_eq!(code, 0);
+    let expected = "\
+# stale: stale_after のあるページ 7・切れた 1・まもなく 2（2d 以内）・書式の誤り 3（時点 2026-12-30T00:00:00Z）
+# 見たページ 10、除外 1: raw/** — --all で含める
+## 切れた（stale_after を過ぎた。誤りという意味ではなく、もう一度確かめる。期限の古い順）
+a/past.md:4｜過ぎた｜stale_after: 2026-09-23T00:00:00Z（98 日前）
+## まもなく切れる（期限の早い順）
+a/offset.md:4｜オフセット｜stale_after: 2026-12-31T23:00:00+09:00（あと 1 日）
+a/date.md:4｜日付だけ｜stale_after: 2027-01-01（あと 2 日）
+## 書式の誤り（読めない値は新しいものとして扱わない。2026-06-30T00:00:00Z のようなオフセットつきの日時か、2026-06-30 で書き直す）
+a/bad.md:4｜書式の誤り｜stale_after: 2026/09/23
+a/nooffset.md:4｜オフセットなし｜stale_after: 2026-09-23T00:00:00
+a/number.md:4｜数｜stale_after: 20260923
+# 判定はしない。中身を確かめ、まだ正しければ stale_after を先に延ばす（違っていれば直す）
+";
+    assert_eq!(text, expected);
 
-    // 読めない下限はエラー
-    let bundle = Bundle::load(&fixture()).unwrap();
-    let cfg = config();
-    let dict = Dictionary::build(&bundle, &cfg.aliases).unwrap();
+    // 読めない指定はエラー
+    let bundle = Bundle::load(&root).unwrap();
+    let config = Config::default();
+    let dict = Dictionary::build(&bundle, &config.aliases).unwrap();
     let cx = Context {
         bundle: &bundle,
         dict: &dict,
-        config: &cfg,
-        has_config: true,
+        config: &config,
+        has_config: false,
     };
-    for bad in ["1.5", "x", "-0.1"] {
-        let cmd = Command::Stale {
-            opts: StaleOptions {
-                min_score: Some(bad.into()),
-                ..StaleOptions::default()
-            },
-        };
-        assert!(command::run(&cmd, &cx, &mut Vec::new()).is_err(), "{bad}");
+    for opts in [
+        StaleOptions {
+            at: Some("2026/12/30".into()),
+            ..StaleOptions::default()
+        },
+        StaleOptions {
+            within: Some("30".into()),
+            ..StaleOptions::default()
+        },
+    ] {
+        let mut out = Vec::new();
+        assert!(command::run(&Command::Stale { opts }, &cx, &mut out).is_err());
     }
+    let _ = std::fs::remove_dir_all(&root);
 }
 
+/// search は、stale_after が切れたページ（と書式の誤り）の範囲に印を付ける。順位は変えない。
 #[test]
-fn without_marks_declared_nothing_is_searched() {
-    let cfg = Config::parse("", None).unwrap();
-    let (code, text) = run_with(&cfg, StaleOptions::default());
-    assert_eq!(code, 0);
+fn search_marks_stale_ranges() {
+    let root = bundle_dir("search");
+    let (_, out) = run(
+        &root,
+        Command::Search {
+            terms: vec!["Widget".into()],
+            opts: SearchOptions {
+                json: true,
+                top: 20,
+                ..SearchOptions::default()
+            },
+        },
+    );
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let stale: Vec<&str> = v["ranges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["stale"] == true)
+        .map(|r| r["rel"].as_str().unwrap())
+        .collect();
+    // 今の時点で切れている a/past.md と、書式の誤り 3 件（offset・date・far は 2026-12-31 以降なので、
+    // この試験を 2026-12-31 より後に流すと増える）
+    for rel in ["a/past.md", "a/bad.md", "a/nooffset.md", "a/number.md"] {
+        assert!(stale.contains(&rel), "{rel}: {stale:?}");
+    }
+    assert!(!stale.contains(&"a/far.md"));
+    assert!(!stale.contains(&"a/none.md"));
+
+    let (_, text) = run(
+        &root,
+        Command::Search {
+            terms: vec!["Widget".into()],
+            opts: SearchOptions {
+                top: 20,
+                ..SearchOptions::default()
+            },
+        },
+    );
     assert!(
-        text.contains("変更の印が設定にないため、候補は探さない（[search.timeline] superseded）"),
+        text.contains("stale_after 切れ（2026-09-23T00:00:00Z）"),
         "{text}"
     );
-}
-
-#[test]
-fn stale_config_is_validated() {
-    assert!(Config::parse("[stale]\nmin_score = 1.5\n", None).is_err());
-    assert!(Config::parse("[stale]\nunknown = 1\n", None).is_err());
-    let c = Config::parse("[stale]\nmin_score = 0.4\nmax = 0\n", None).unwrap();
-    assert_eq!(c.stale.min_score, 0.4);
-    assert_eq!(c.stale.max, 0);
+    assert!(text.contains("stale_after の書式の誤り"), "{text}");
+    let _ = std::fs::remove_dir_all(&root);
 }
