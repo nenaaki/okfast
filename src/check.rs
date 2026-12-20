@@ -140,7 +140,7 @@ pub fn check(bundle: &Bundle, config: &Config, config_path: Option<&Path>) -> Re
     check_dictionary(&dict, config, &mut report);
     check_search(bundle, config, &mut report)?;
     check_search_ranges(bundle, config, &mut report)?;
-    check_drift(config, &mut report);
+    check_drift(bundle, config, &mut report)?;
     check_families(bundle, config, &mut report);
     Ok(report)
 }
@@ -1101,11 +1101,53 @@ fn check_families(bundle: &Bundle, config: &Config, report: &mut Report) {
     report.sections.push(s.0);
 }
 
-fn check_drift(config: &Config, report: &mut Report) {
+fn check_drift(bundle: &Bundle, config: &Config, report: &mut Report) -> Result<()> {
     let st = &config.drift;
+    if let Some(c) = &st.conclusions {
+        let fam = crate::families::Families::new(bundle, &config.families);
+        let r = crate::freshness::conclusions(bundle, c, &fam, &[])?;
+        let mut s = SectionBuilder::new(format!("[drift.conclusions] heading = {}", c.heading));
+        if r.with_heading == 0 {
+            s.warn(format!(
+                "見出しが「{}」で始まる節のあるページがない（見たページ {}）",
+                c.heading, r.pages
+            ));
+        } else {
+            s.info(format!(
+                "結論の節のあるページ {}（見たページ {}）・時点の読めないもの {}・時点より新しい節のあるもの {}",
+                r.with_heading,
+                r.pages,
+                r.undated.len(),
+                r.newer.len()
+            ));
+        }
+        report.sections.push(s.0);
+    }
+    if let Some(d) = &st.deps {
+        let r = crate::freshness::deps(bundle, d, &[])?;
+        let mut s = SectionBuilder::new("[drift.deps]");
+        if r.edges == 0 {
+            s.warn("依存が 1 つもない。keys・reverse のキーの名前を確かめる");
+        } else {
+            s.info(format!(
+                "依存 {}・前提が後から変わったもの {}",
+                r.edges,
+                r.stale.len()
+            ));
+        }
+        if !r.missing.is_empty() {
+            let items: Vec<String> = r
+                .missing
+                .iter()
+                .map(|m| format!("{}: {}（{}）", m.rel, m.target, m.via))
+                .collect();
+            s.warn(format!("先のない依存: {}", list(&items)));
+        }
+        report.sections.push(s.0);
+    }
     let def = crate::config::DriftConfig::default();
     if st.min_score == def.min_score && st.max == def.max {
-        return;
+        return Ok(());
     }
     let mut s = SectionBuilder::new(format!(
         "[drift] min_score = {}・max = {}",
@@ -1124,4 +1166,5 @@ fn check_drift(config: &Config, report: &mut Report) {
         s.info("max = 0: 候補をすべて出す");
     }
     report.sections.push(s.0);
+    Ok(())
 }

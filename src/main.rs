@@ -193,6 +193,10 @@ enum Command {
         /// 出す候補の数の上限（省略時は設定の [drift] max。0 は無制限）。
         #[arg(short = 'n', long, value_name = "N")]
         max: Option<usize>,
+        /// 調べる種類（marks: 変更の印の付け忘れ、conclusions: 結論の節より新しい節、deps: 前提が後から
+        /// 変わったページ。カンマ区切り・複数可。省略時はすべて。conclusions と deps は設定に宣言があるときだけ）。
+        #[arg(long = "kind", value_name = "KIND", value_delimiter = ',')]
+        kinds: Vec<String>,
     },
     /// 語がどう言い換えられるかを表示する。
     Aliases {
@@ -400,6 +404,7 @@ fn run(cli: Cli) -> okfast::Result<ExitCode> {
             paths,
             min_score,
             max,
+            kinds,
         } => command::Command::Drift {
             opts: command::DriftOptions {
                 all: *all,
@@ -407,6 +412,7 @@ fn run(cli: Cli) -> okfast::Result<ExitCode> {
                 paths: paths.clone(),
                 min_score: min_score.clone(),
                 max: *max,
+                kinds: kinds.clone(),
             },
         },
         Command::Search {

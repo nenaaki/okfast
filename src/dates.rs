@@ -118,7 +118,7 @@ fn date_at(b: &[u8]) -> Option<(Date, usize)> {
 }
 
 /// 年・月・日を日付にする。ありえない月日は `None`。
-fn ymd(year: u32, month: u32, day: u32) -> Option<Date> {
+pub(crate) fn ymd(year: u32, month: u32, day: u32) -> Option<Date> {
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
     let days = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -136,8 +136,13 @@ fn ymd(year: u32, month: u32, day: u32) -> Option<Date> {
 /// ページを書いた日（OKF 0.3 §5.2 の `generated.at`）。年のない日付の年を決める基準にする。
 /// §5 の書式で読めなければ `None`。日付は書かれたとおり（オフセットを UTC に直す前）の日付。
 pub fn generated_at(page: &Page) -> Option<Date> {
+    generated_timestamp(page).map(|t| t.date)
+}
+
+/// ページの `generated.at` の時刻（OKF 0.3 §5 の書式で読めるときだけ）。
+pub fn generated_timestamp(page: &Page) -> Option<Timestamp> {
     match page.frontmatter().get_path(&["generated", "at"])? {
-        yaml_rust2::Yaml::String(s) => parse_timestamp(s).map(|t| t.date),
+        yaml_rust2::Yaml::String(s) => parse_timestamp(s),
         _ => None,
     }
 }
@@ -294,7 +299,7 @@ fn civil_from_days(days: i64) -> (u32, u32, u32) {
 }
 
 /// 1970-01-01 からの日数（先発グレゴリオ暦）。
-fn days_from_civil(year: u32, month: u32, day: u32) -> i64 {
+pub(crate) fn days_from_civil(year: u32, month: u32, day: u32) -> i64 {
     let y = i64::from(year) - i64::from(month <= 2);
     let era = y.div_euclid(400);
     let yoe = y - era * 400;

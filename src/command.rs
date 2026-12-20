@@ -229,6 +229,8 @@ pub struct DriftOptions {
     pub min_score: Option<String>,
     /// 出す候補の数の上限（`None` は設定の `[drift] max`。0 は無制限）。
     pub max: Option<usize>,
+    /// 調べる種類（`marks`・`conclusions`・`deps`。カンマ区切りも可。空ならすべて）。
+    pub kinds: Vec<String>,
 }
 
 /// コマンドを実行するための材料。
@@ -2020,6 +2022,7 @@ fn stale(o: &StaleOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8>
 
 fn drift(o: &DriftOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8> {
     use crate::drift::{self as st, Options};
+    let kinds = DriftKinds::parse(&o.kinds)?;
     let min_score = match &o.min_score {
         None => None,
         Some(s) => match s.trim().parse::<f64>() {
@@ -2032,15 +2035,34 @@ fn drift(o: &DriftOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8>
         },
     };
     let cfg = cx.config;
-    let r = st::drift(
-        cx.bundle,
-        cfg,
-        &Options {
-            include_all: o.all,
-            paths: o.paths.clone(),
-            min_score,
-        },
-    )?;
+    let r = if kinds.marks {
+        st::drift(
+            cx.bundle,
+            cfg,
+            &Options {
+                include_all: o.all,
+                paths: o.paths.clone(),
+                min_score,
+            },
+        )?
+    } else {
+        st::DriftResult {
+            marks: Vec::new(),
+            candidates: Vec::new(),
+            searched: 0,
+            excluded: 0,
+            min_score: min_score.unwrap_or(cfg.drift.min_score),
+        }
+    };
+    let fam = Families::new(cx.bundle, &cfg.families);
+    let conclusions = match (&cfg.drift.conclusions, kinds.conclusions) {
+        (Some(c), true) => Some(crate::freshness::conclusions(cx.bundle, c, &fam, &o.paths)?),
+        _ => None,
+    };
+    let deps = match (&cfg.drift.deps, kinds.deps) {
+        (Some(d), true) => Some(crate::freshness::deps(cx.bundle, d, &o.paths)?),
+        _ => None,
+    };
     let max = o.max.unwrap_or(cfg.drift.max);
     let shown = if max == 0 {
         r.candidates.len()
@@ -2048,9 +2070,172 @@ fn drift(o: &DriftOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8>
         r.candidates.len().min(max)
     };
     if o.json {
-        print_drift_json(&r, cfg, &o.paths, shown, out);
+        print_drift_json(
+            &r,
+            (&kinds, conclusions.as_ref(), deps.as_ref()),
+            cfg,
+            &o.paths,
+            shown,
+            out,
+        );
         return Ok(0);
     }
+    if kinds.marks {
+        print_drift_marks(&r, o, cfg, shown, out);
+    }
+    if kinds.conclusions {
+        match &conclusions {
+            Some(c) => print_drift_conclusions(c, out),
+            None if kinds.explicit => {
+                let _ = writeln!(
+                    out,
+                    "# 結論の節の検査は設定にないため、しない（[drift.conclusions]）"
+                );
+            }
+            None => {}
+        }
+    }
+    if kinds.deps {
+        match &deps {
+            Some(d) => print_drift_deps(d, out),
+            None if kinds.explicit => {
+                let _ = writeln!(out, "# 依存の検査は設定にないため、しない（[drift.deps]）");
+            }
+            None => {}
+        }
+    }
+    Ok(0)
+}
+
+/// drift で調べる種類（`--kind`。空ならすべて）。
+struct DriftKinds {
+    marks: bool,
+    conclusions: bool,
+    deps: bool,
+    /// `--kind` で挙げたか。
+    explicit: bool,
+}
+
+impl DriftKinds {
+    /// drift の種類の名前。
+    const NAMES: [&'static str; 3] = ["marks", "conclusions", "deps"];
+
+    fn parse(kinds: &[String]) -> Result<Self> {
+        let names: Vec<&str> = kinds
+            .iter()
+            .flat_map(|k| k.split(','))
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .collect();
+        if let Some(bad) = names.iter().find(|k| !Self::NAMES.contains(k)) {
+            return Err(crate::Error::Query(format!(
+                "--kind の「{bad}」は知らない種類（{}）",
+                Self::NAMES.join("・")
+            )));
+        }
+        let all = names.is_empty();
+        Ok(DriftKinds {
+            marks: all || names.contains(&"marks"),
+            conclusions: all || names.contains(&"conclusions"),
+            deps: all || names.contains(&"deps"),
+            explicit: !all,
+        })
+    }
+
+    fn names(&self) -> Vec<&'static str> {
+        let on = [self.marks, self.conclusions, self.deps];
+        Self::NAMES
+            .iter()
+            .zip(on)
+            .filter(|(_, b)| *b)
+            .map(|(n, _)| *n)
+            .collect()
+    }
+}
+
+/// drift の結論の節の検査の結果（テキスト）。
+fn print_drift_conclusions(c: &crate::freshness::Conclusions<'_>, out: &mut impl Write) {
+    let _ = writeln!(
+        out,
+        "## 結論の節より新しい節（{} ページ。結論の節のあるページ {}・時点の読めないもの {}）",
+        c.newer.len(),
+        c.with_heading,
+        c.undated.len()
+    );
+    for n in &c.newer {
+        let place = if n.newer_rel == n.rel {
+            format!("{} 行目", n.newer_line)
+        } else {
+            format!("{}:{}", n.newer_rel, n.newer_line)
+        };
+        let _ = writeln!(
+            out,
+            "{}:{}｜{} 時点｜{place}「{}」が {}",
+            n.rel,
+            n.line,
+            dates::format(n.as_of),
+            snippet(n.heading.trim(), LATEST_SNIPPET),
+            dates::format(n.newer)
+        );
+    }
+    for u in &c.undated {
+        let _ = writeln!(out, "{}:{}｜時点が読めない", u.rel, u.line);
+    }
+    if !c.newer.is_empty() || !c.undated.is_empty() {
+        let _ = writeln!(
+            out,
+            "# 判定はしない。新しい節で触れた論点を結論の節と比べ、直したら時点を進める"
+        );
+    }
+}
+
+/// drift の依存の検査の結果（テキスト）。
+fn print_drift_deps(d: &crate::freshness::Deps<'_>, out: &mut impl Write) {
+    let pages = {
+        let mut v: Vec<&str> = d.stale.iter().map(|s| s.from).collect();
+        v.sort_unstable();
+        v.dedup();
+        v.len()
+    };
+    let _ = writeln!(
+        out,
+        "## 前提が後から変わったページ（{pages} ページ・{} 件。見た依存 {}・先のないもの {}）",
+        d.stale.len(),
+        d.edges,
+        d.missing.len()
+    );
+    for s in &d.stale {
+        let _ = writeln!(
+            out,
+            "{}｜前提 {}（{}）が {} 日後に更新（{} → {}）",
+            s.from,
+            s.to,
+            s.via,
+            s.days,
+            dates::format(s.from_at.date),
+            dates::format(s.to_at.date)
+        );
+    }
+    for m in &d.missing {
+        let _ = writeln!(out, "{}｜{} の先のページがない: {}", m.rel, m.via, m.target);
+    }
+    if !d.stale.is_empty() {
+        let _ = writeln!(
+            out,
+            "# 判定はしない。前提のページの変更を読み、響くなら直して generated.at を進める"
+        );
+    }
+}
+
+/// drift の印の行の検査の結果（テキスト）。
+fn print_drift_marks(
+    r: &crate::drift::DriftResult<'_>,
+    o: &DriftOptions,
+    cfg: &Config,
+    shown: usize,
+    out: &mut impl Write,
+) {
+    use crate::drift as st;
     let problems: Vec<&st::Mark<'_>> = r.problems().collect();
     let _ = writeln!(
         out,
@@ -2065,7 +2250,7 @@ fn drift(o: &DriftOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8>
             out,
             "# 変更の印が設定にないため、候補は探さない（[search.timeline] superseded）"
         );
-        return Ok(0);
+        return;
     }
     let mut summary = format!("# 見たページ {}", r.searched);
     if !o.paths.is_empty() {
@@ -2150,12 +2335,16 @@ fn drift(o: &DriftOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8>
         out,
         "# 判定はしない。候補の行と最新の行を読み、古いままなら印を付ける（またはその行を直す）"
     );
-    Ok(0)
 }
 
 /// drift の結果を 1 行の JSON で出す。書式は README の「drift の JSON」。
 fn print_drift_json(
     r: &crate::drift::DriftResult<'_>,
+    (kinds, conclusions, deps): (
+        &DriftKinds,
+        Option<&crate::freshness::Conclusions<'_>>,
+        Option<&crate::freshness::Deps<'_>>,
+    ),
     cfg: &Config,
     paths: &[String],
     shown: usize,
@@ -2163,7 +2352,44 @@ fn print_drift_json(
 ) {
     use serde::Serialize;
     #[derive(Serialize)]
+    struct JNewer<'a> {
+        kind: &'static str,
+        rel: &'a str,
+        line: usize,
+        as_of: String,
+        newer: String,
+        newer_rel: &'a str,
+        newer_line: usize,
+        heading: &'a str,
+    }
+    #[derive(Serialize)]
+    struct JUndated<'a> {
+        rel: &'a str,
+        line: usize,
+    }
+    #[derive(Serialize)]
+    struct JDep<'a> {
+        kind: &'static str,
+        from: &'a str,
+        to: &'a str,
+        via: &'a str,
+        days: f64,
+        from_at: String,
+        to_at: String,
+    }
+    #[derive(Serialize)]
+    struct JMissing<'a> {
+        rel: &'a str,
+        target: &'a str,
+        via: &'a str,
+    }
+    #[derive(Serialize)]
     struct Out<'a> {
+        kinds: Vec<&'static str>,
+        conclusions: Option<Vec<JNewer<'a>>>,
+        undated: Option<Vec<JUndated<'a>>>,
+        deps: Option<Vec<JDep<'a>>>,
+        missing: Option<Vec<JMissing<'a>>>,
         marks: usize,
         total_candidates: usize,
         searched: usize,
@@ -2217,6 +2443,55 @@ fn print_drift_json(
     }
     let round = |x: f64| (x * 1000.0).round() / 1000.0;
     let v = Out {
+        kinds: kinds.names(),
+        conclusions: conclusions.map(|c| {
+            c.newer
+                .iter()
+                .map(|n| JNewer {
+                    kind: "conclusions",
+                    rel: n.rel,
+                    line: n.line,
+                    as_of: dates::format(n.as_of),
+                    newer: dates::format(n.newer),
+                    newer_rel: n.newer_rel,
+                    newer_line: n.newer_line,
+                    heading: n.heading,
+                })
+                .collect()
+        }),
+        undated: conclusions.map(|c| {
+            c.undated
+                .iter()
+                .map(|u| JUndated {
+                    rel: u.rel,
+                    line: u.line,
+                })
+                .collect()
+        }),
+        deps: deps.map(|d| {
+            d.stale
+                .iter()
+                .map(|s| JDep {
+                    kind: "deps",
+                    from: s.from,
+                    to: s.to,
+                    via: &s.via,
+                    days: s.days,
+                    from_at: s.from_at.to_utc_string(),
+                    to_at: s.to_at.to_utc_string(),
+                })
+                .collect()
+        }),
+        missing: deps.map(|d| {
+            d.missing
+                .iter()
+                .map(|m| JMissing {
+                    rel: m.rel,
+                    target: &m.target,
+                    via: &m.via,
+                })
+                .collect()
+        }),
         marks: r.marks.len(),
         total_candidates: r.candidates.len(),
         searched: r.searched,

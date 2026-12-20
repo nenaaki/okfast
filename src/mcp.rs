@@ -182,7 +182,7 @@ fn tools(root: &str) -> Value {
             "name": "drift",
             "title": "okfast drift",
             "description": format!(
-                "OKF バンドル（{root}）で、最新の結論に追いついていない記述の候補を探す。変更の印（設定の                  [search.timeline] superseded）の付いた行ごとに、同じ出典を引いていて中身が似ている、印のない行を返す                 （`パス:行｜種類｜抜粋｜点 ≒ 印の行（日付 に変更）｜最新: パス:行（日付）「抜粋」`）。判定はしないので、                 候補の行と最新の行を読んで古いままかを決める。変更の印から最新の行までたどれない印の行（連鎖の不備）も返す。"
+                "OKF バンドル（{root}）で、最新の結論に追いついていない記述の候補を探す。変更の印（設定の                  [search.timeline] superseded）の付いた行ごとに、同じ出典を引いていて中身が似ている、印のない行を返す                 （`パス:行｜種類｜抜粋｜点 ≒ 印の行（日付 に変更）｜最新: パス:行（日付）「抜粋」`）。判定はしないので、                 候補の行と最新の行を読んで古いままかを決める。変更の印から最新の行までたどれない印の行（連鎖の不備）も返す。                 設定に [drift.conclusions] があれば結論の節（表）の時点より新しい節を、[drift.deps] があれば前提のページが後から                 更新されたページも返す（kind で絞れる）。"
             ),
             "inputSchema": {
                 "type": "object",
@@ -190,6 +190,7 @@ fn tools(root: &str) -> Value {
                     "path": {"type": "array", "items": {"type": "string"}, "description": "この glob に当たるページの行だけを候補にする（exclude に当たるページも含める。印の行はバンドル全体から集める）"},
                     "min_score": {"type": "number", "minimum": 0, "maximum": 1, "description": "候補にする、印の行と似ている度合い（0〜1）の下限（既定は設定の [drift] min_score）"},
                     "max": {"type": "integer", "minimum": 0, "description": "出す候補の数の上限（既定は設定の [drift] max。0 は無制限）"},
+                    "kind": {"type": "array", "items": {"type": "string", "enum": ["marks", "conclusions", "deps"]}, "description": "調べる種類（既定はすべて）。marks: 変更の印の付け忘れの候補、conclusions: 結論の節より新しい節（[drift.conclusions]）、deps: 前提が後から変わったページ（[drift.deps]）"},
                     "json": {"type": "boolean", "description": "結果を 1 行の JSON で出す（プログラム用）"},
                     "all": {"type": "boolean", "description": "設定の exclude を無視してすべてのページを見る"}
                 }
@@ -387,6 +388,21 @@ fn drift_options(args: &Value) -> Result<DriftOptions, (i64, String)> {
                     .and_then(|n| usize::try_from(n).ok())
                     .ok_or((-32602, "max は 0 以上の整数".to_string()))?,
             ),
+        },
+        kinds: match args.get("kind") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(a)) if a.iter().all(Value::is_string) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+            Some(_) => {
+                return Err((
+                    -32602,
+                    "kind は marks・conclusions・deps の文字列か、その配列".to_string(),
+                ));
+            }
         },
     })
 }
