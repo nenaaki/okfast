@@ -710,8 +710,69 @@ fn check_search_ranges(bundle: &Bundle, config: &Config, report: &mut Report) ->
         report.sections.push(s.0);
     }
 
-    if !must.headings.is_empty() || !must.pages.is_empty() {
+    check_status(bundle, config, report);
+
+    if !must.headings.is_empty() || !must.pages.is_empty() || must.open_issues.is_some() {
         let mut s = SectionBuilder::new("[search.must_read]");
+        if let Some(oi) = &must.open_issues {
+            let typed: Vec<&crate::bundle::Page> = bundle
+                .pages
+                .iter()
+                .map(|p| &**p)
+                .filter(|p| p.frontmatter().okf_type().as_deref() == Some(oi.okf_type.as_str()))
+                .collect();
+            let open: Vec<&crate::bundle::Page> = match &oi.unresolved {
+                Some(kv) => {
+                    let v = kv.value_string();
+                    typed
+                        .iter()
+                        .copied()
+                        .filter(|p| p.frontmatter().string(&kv.key).as_deref() == Some(v.as_str()))
+                        .collect()
+                }
+                None => typed.clone(),
+            };
+            let mut linked = 0;
+            let mut broken: Vec<String> = Vec::new();
+            for p in &open {
+                let mut any = false;
+                for v in p.frontmatter().strings(&oi.link_key) {
+                    match crate::markdown::resolve_path(&p.rel, &v) {
+                        Some(crate::markdown::PathTarget::Bundle(t))
+                            if bundle.page(&t).is_some() =>
+                        {
+                            any = true
+                        }
+                        _ => broken.push(format!("{}: {v}", p.rel)),
+                    }
+                }
+                if any {
+                    linked += 1;
+                }
+            }
+            if typed.is_empty() {
+                s.warn(format!(
+                    "open_issues: type が {} のページがない",
+                    oi.okf_type
+                ));
+            } else {
+                s.info(format!(
+                    "open_issues: type {} のページ {}・未解決 {}・{} で効く先のあるもの {}",
+                    oi.okf_type,
+                    typed.len(),
+                    open.len(),
+                    oi.link_key,
+                    linked
+                ));
+            }
+            if !broken.is_empty() {
+                s.warn(format!(
+                    "open_issues: {} の値がバンドルの中のページに解決できない: {}",
+                    oi.link_key,
+                    list(&broken)
+                ));
+            }
+        }
         if !must.headings.is_empty() {
             let words: Vec<String> = must.headings.iter().map(|w| fold(w)).collect();
             let mut found: Vec<String> = Vec::new();
@@ -888,6 +949,62 @@ fn check_search_ranges(bundle: &Bundle, config: &Config, report: &mut Report) ->
 }
 
 /// `[drift]`（既定から変えたときだけ）。
+/// ページの状態（OKF 0.3 §5.4）: deprecated・一覧にない status のページの数と、たどれない superseded_by。
+fn check_status(bundle: &Bundle, config: &Config, report: &mut Report) {
+    use crate::status::{Status, replacement};
+    use crate::timeline::ChainEnd;
+    let sc = &config.search.status;
+    let (mut deprecated, mut other, mut broken) = (0, Vec::new(), Vec::new());
+    for p in &bundle.pages {
+        match Status::of(p) {
+            Status::Deprecated => {
+                deprecated += 1;
+                if let Some(r) = replacement(bundle, p, config.search.timeline.chain_max) {
+                    if r.end != ChainEnd::Latest {
+                        let last = r
+                            .chain
+                            .last()
+                            .map(|t| t.rel().to_string())
+                            .unwrap_or_default();
+                        broken.push(format!("{}（{}: {last}）", p.rel, r.end.as_str()));
+                    }
+                }
+            }
+            Status::Other(v) => other.push(format!("{}（{v}）", p.rel)),
+            _ => {}
+        }
+    }
+    if deprecated == 0 && other.is_empty() {
+        return;
+    }
+    let mut s = SectionBuilder::new(format!(
+        "[search.status] demote = {}・follow = {}",
+        sc.demote, sc.follow
+    ));
+    s.info(format!(
+        "deprecated のページ {deprecated}・一覧にない status のページ {}{}",
+        other.len(),
+        if sc.demote < 1.0 {
+            "（search で点を下げる）"
+        } else {
+            "（demote = 1.0 なので点は下げない）"
+        }
+    ));
+    if !other.is_empty() {
+        s.info(format!(
+            "一覧にない status（draft・stable・deprecated のほか。stable ではない）: {}",
+            list(&other)
+        ));
+    }
+    if !broken.is_empty() {
+        s.warn(format!(
+            "superseded_by をたどって現在のページに着かない: {}",
+            list(&broken)
+        ));
+    }
+    report.sections.push(s.0);
+}
+
 /// `[families]` の宣言でつながったページの数と、つなぎ先の見つからない値。
 fn check_families(bundle: &Bundle, config: &Config, report: &mut Report) {
     let fc = &config.families;

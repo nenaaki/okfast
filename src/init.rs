@@ -743,6 +743,35 @@ fn write_search_ranges(o: &mut String, bundle: &Bundle) {
         o,
         "# pages    = [{{ path = \"<glob>\", top = 3 }}]   # window = 0 を足すと当たった行だけ（1 行 1 件の表）"
     );
+    let _ = writeln!(
+        o,
+        "# 主題のページに効く未解決のページ（食い違いなど）。type・状態のキー・効く先のキーはバンドルの書き方を確かめてから書く"
+    );
+    let _ = writeln!(
+        o,
+        "# open_issues = {{ type = \"<type>\", unresolved = {{ key = \"<キー>\", value = false }}, link_key = \"<効く先を指すキー>\" }}"
+    );
+    let _ = writeln!(o);
+    let (deprecated, other) =
+        bundle
+            .pages
+            .iter()
+            .fold((0, 0), |(d, x), p| match crate::status::Status::of(p) {
+                crate::status::Status::Deprecated => (d + 1, x),
+                crate::status::Status::Other(_) => (d, x + 1),
+                _ => (d, x),
+            });
+    let _ = writeln!(
+        o,
+        "# status が deprecated か一覧にない値のページ（OKF 0.3 §5.4）は点を下げ、superseded_by の置き換え先を添える。既定のままでよい"
+    );
+    let _ = writeln!(
+        o,
+        "# 根拠: deprecated のページ {deprecated}・一覧にない status のページ {other}"
+    );
+    let _ = writeln!(o, "# [search.status]");
+    let _ = writeln!(o, "# demote = 0.5    # 点に掛ける倍率（1.0 で下げない）");
+    let _ = writeln!(o, "# follow = true   # 置き換え先を添える");
     let _ = writeln!(o);
     let _ = writeln!(
         o,

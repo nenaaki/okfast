@@ -1443,3 +1443,201 @@ fn families_share_the_dictionary_boost() {
     assert_eq!(hist["boosted"], true, "{v}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn deprecated_pages_are_demoted_and_followed() {
+    // 置き換えられた決定（deprecated）と置き換え先の両方に当たる。中身は同じ重さ
+    let old = "---\ntype: Decision\ntitle: 価格の決定\nstatus: deprecated\nsuperseded_by: new.md\n---\n# 価格の決定\n\n## 決定\n価格は 1 万円。\n";
+    let new =
+        "---\ntype: Decision\ntitle: 価格の決定\n---\n# 価格の決定\n\n## 決定\n価格は 2 万円。\n";
+    let odd = "---\ntype: Decision\ntitle: 価格の決定\nstatus: retired\n---\n# 価格の決定\n\n## 決定\n価格は 3 万円。\n";
+    let root = bundle_dir(
+        "status",
+        &[
+            ("decisions/a-old.md", old),
+            ("decisions/new.md", new),
+            ("decisions/z-odd.md", odd),
+        ],
+    );
+    let order = |v: &Value| -> Vec<String> {
+        v["ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| format!("{}:{}", r["rel"].as_str().unwrap(), r["from"]))
+            .collect()
+    };
+    // 既定: deprecated と一覧にない status は下がる。置き換え先が上
+    let v = json(&root, "", &["価格"], SearchOptions::default());
+    let o = order(&v);
+    assert!(o[0].starts_with("decisions/new.md"), "{v}");
+    assert!(
+        o.iter()
+            .position(|x| x.starts_with("decisions/a-old.md"))
+            .unwrap()
+            > 1,
+        "{v}"
+    );
+    let deprecated = v["ranges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["rel"] == "decisions/a-old.md")
+        .unwrap();
+    assert_eq!(deprecated["status"], "deprecated");
+    assert_eq!(
+        deprecated["superseded_by"]["chain"],
+        serde_json::json!(["decisions/new.md"])
+    );
+    assert_eq!(deprecated["superseded_by"]["chain_end"], "latest");
+    assert_eq!(
+        deprecated["superseded_by"]["latest"]["rel"],
+        "decisions/new.md"
+    );
+    let odd = v["ranges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["rel"] == "decisions/z-odd.md")
+        .unwrap();
+    assert_eq!(odd["status"], "retired");
+    assert_eq!(odd["superseded_by"], Value::Null);
+    // 置き換え先の範囲は、結果にあればその範囲
+    let latest = &deprecated["superseded_by"]["latest"];
+    assert!(
+        o.contains(&format!("decisions/new.md:{}", latest["from"])),
+        "{v}"
+    );
+
+    // demote = 1.0・follow = false なら今と同じ（同点は相対パスの順）
+    let off = "[search.status]\ndemote = 1.0\nfollow = false\n";
+    let v = json(&root, off, &["価格"], SearchOptions::default());
+    assert!(order(&v)[0].starts_with("decisions/a-old.md"), "{v}");
+    assert!(
+        v["ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["superseded_by"].is_null())
+    );
+
+    // テキスト: 状態の注記と置き換え先の行
+    let (_, out) = run(&root, "", &["価格"], SearchOptions::default());
+    assert!(out.contains("status: deprecated"), "{out}");
+    assert!(out.contains("status: retired"), "{out}");
+    assert!(
+        out.contains("  → 置き換え先（superseded_by）: decisions/new.md:"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn superseded_chains_end_with_a_reason() {
+    let dep = |to: &str| {
+        format!(
+            "---\ntype: Decision\nstatus: deprecated\nsuperseded_by: {to}\n---\n# 決定\n価格の話。\n"
+        )
+    };
+    let (a, b, c, d) = (dep("b.md"), dep("c.md"), dep("/b.md"), dep("missing.md"));
+    let e = "---\ntype: Decision\nstatus: deprecated\n---\n# 決定\n価格の話。\n";
+    let f = dep("e.md");
+    let root = bundle_dir(
+        "supersededchain",
+        &[
+            ("a.md", &a),
+            ("b.md", &b),
+            ("c.md", &c),
+            ("d.md", &d),
+            ("e.md", e),
+            ("f.md", &f),
+        ],
+    );
+    let v = json(&root, "", &["価格"], SearchOptions::default());
+    let of = |rel: &str| -> Value {
+        v["ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["rel"] == rel)
+            .unwrap()["superseded_by"]
+            .clone()
+    };
+    // a → b → c → b は輪
+    assert_eq!(of("a.md")["chain_end"], "cycle", "{v}");
+    assert_eq!(of("a.md")["chain"], serde_json::json!(["b.md", "c.md"]));
+    assert_eq!(of("d.md")["chain_end"], "broken_link");
+    assert_eq!(of("d.md")["chain"], serde_json::json!(["missing.md"]));
+    assert_eq!(of("d.md")["latest"], Value::Null);
+    // superseded_by のない deprecated は置き換え先なし。そこへ着いたら no_link
+    assert_eq!(of("e.md"), Value::Null);
+    assert_eq!(of("f.md")["chain_end"], "no_link");
+    let (_, out) = run(&root, "", &["価格"], SearchOptions::default());
+    assert!(
+        out.contains("→ 置き換え先をたどれない: 置き換え先のページがない（missing.md）"),
+        "{out}"
+    );
+    assert!(
+        out.contains("→ 置き換え先をたどれない: 置き換え先が輪になっている"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn open_issues_join_the_must_read_ranges() {
+    let req = "---\ntype: Requirement\ntitle: 価格表\n---\n# 価格表\n価格は 1 万円。\n";
+    let open = "---\ntype: Contradiction\ntitle: 単位の食い違い\nresolved: false\naffects: [/req/price.md]\n---\n# 単位の食い違い\n税込みか税抜きかが資料で違う。\n";
+    let closed = "---\ntype: Contradiction\ntitle: 通貨の食い違い\nresolved: true\naffects: [/req/price.md]\n---\n# 通貨の食い違い\n円かドルか。\n";
+    let other = "---\ntype: Contradiction\ntitle: 納期の食い違い\nresolved: false\naffects: [/req/other.md]\n---\n# 納期の食い違い\n納期が違う。\n";
+    let root = bundle_dir(
+        "openissues",
+        &[
+            ("req/price.md", req),
+            ("issues/open.md", open),
+            ("issues/closed.md", closed),
+            ("issues/other.md", other),
+        ],
+    );
+    let must = |v: &Value| -> Vec<(String, Value)> {
+        v["ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["must"] == true)
+            .map(|r| {
+                (
+                    r["rel"].as_str().unwrap().to_string(),
+                    r["open_issue"].clone(),
+                )
+            })
+            .collect()
+    };
+    // 宣言がなければ、語に当たらない食い違いは出ない
+    let v = json(&root, "", &["価格"], SearchOptions::default());
+    assert!(must(&v).is_empty(), "{v}");
+    let cfg = "[search.must_read]\nopen_issues = { type = \"Contradiction\", unresolved = { key = \"resolved\", value = false }, link_key = \"affects\" }\n";
+    let v = json(&root, cfg, &["価格"], SearchOptions::default());
+    assert_eq!(
+        must(&v),
+        vec![("issues/open.md".to_string(), Value::from("req/price.md"))],
+        "{v}"
+    );
+    let r = &v["ranges"][0];
+    assert_eq!(
+        (r["from"].as_u64(), r["to"].as_u64()),
+        (Some(7), Some(8)),
+        "{v}"
+    );
+    let (_, out) = run(&root, cfg, &["価格"], SearchOptions::default());
+    assert!(
+        out.contains("issues/open.md:7-8［§単位の食い違い｜未解決: req/price.md に効く］"),
+        "{out}"
+    );
+    // unresolved を省けば、その type のページはすべて
+    let cfg2 =
+        "[search.must_read]\nopen_issues = { type = \"Contradiction\", link_key = \"affects\" }\n";
+    let v = json(&root, cfg2, &["価格"], SearchOptions::default());
+    assert_eq!(must(&v).len(), 2, "{v}");
+    let _ = std::fs::remove_dir_all(&root);
+}
