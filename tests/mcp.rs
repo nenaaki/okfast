@@ -1,4 +1,4 @@
-//! MCP サーバー: ツールの出力が CLI の grep・search・aliases・stale と同じであること。
+//! MCP サーバー: ツールの出力が CLI の grep・search・aliases・drift と同じであること。
 
 use serde_json::Value;
 use std::io::Write;
@@ -99,9 +99,9 @@ fn tools_match_cli_output() {
 }
 
 #[test]
-fn stale_tool_matches_cli() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stale");
-    let cache = std::env::temp_dir().join(format!("okfast-mcp-stale-{}", std::process::id()));
+fn drift_tool_matches_cli() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/drift");
+    let cache = std::env::temp_dir().join(format!("okfast-mcp-drift-{}", std::process::id()));
     let cmd = |args: &[&str]| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_okfast"));
         c.arg("-b")
@@ -114,9 +114,12 @@ fn stale_tool_matches_cli() {
     let msgs = [
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stale","arguments":{}}}"#,
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stale","arguments":{"path":["notes/**"],"min_score":0.5,"max":1,"json":true}}}"#,
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stale","arguments":{"min_score":"x"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"drift","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"drift","arguments":{"path":["notes/**"],"min_score":0.5,"max":1,"json":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"drift","arguments":{"min_score":"x"}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"stale","arguments":{"at":"2026-12-01"}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"stale","arguments":{"at":"2026-09-01T00:00:00+09:00","within":"30d","path":["notes/**"],"json":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"stale","arguments":{"within":"x"}}}"#,
     ];
     let mut child = cmd(&["mcp"])
         .stdin(Stdio::piped())
@@ -142,7 +145,7 @@ fn stale_tool_matches_cli() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(resp.len(), 4);
+    assert_eq!(resp.len(), 7);
     let text = |i: usize| {
         resp[i]["result"]["content"][0]["text"]
             .as_str()
@@ -150,12 +153,12 @@ fn stale_tool_matches_cli() {
             .to_string()
     };
     let cli = |args: &[&str]| String::from_utf8(cmd(args).output().unwrap().stdout).unwrap();
-    assert_eq!(text(1), cli(&["stale"]));
+    assert_eq!(text(1), cli(&["drift"]));
     assert!(text(1).contains("候補 2"), "{}", text(1));
     assert_eq!(
         text(2),
         cli(&[
-            "stale",
+            "drift",
             "--path",
             "notes/**",
             "--min-score",
@@ -167,5 +170,21 @@ fn stale_tool_matches_cli() {
     );
     // 読めない下限はエラーとして返す
     assert_eq!(resp[3]["result"]["isError"], true);
+    assert_eq!(text(4), cli(&["stale", "--at", "2026-12-01"]));
+    assert!(text(4).contains("切れた 1・書式の誤り 1"), "{}", text(4));
+    assert_eq!(
+        text(5),
+        cli(&[
+            "stale",
+            "--at",
+            "2026-09-01T00:00:00+09:00",
+            "--within",
+            "30d",
+            "--path",
+            "notes/**",
+            "--json"
+        ])
+    );
+    assert_eq!(resp[6]["result"]["isError"], true);
     let _ = std::fs::remove_dir_all(&cache);
 }

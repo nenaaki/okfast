@@ -714,9 +714,9 @@ fn write_search_ranges(o: &mut String, bundle: &Bundle) {
     let _ = writeln!(o);
     let _ = writeln!(
         o,
-        "# okfast stale（変更の印の付け忘れの候補）。既定のままでよい"
+        "# okfast drift（変更の印の付け忘れの候補）。既定のままでよい"
     );
-    let _ = writeln!(o, "# [stale]");
+    let _ = writeln!(o, "# [drift]");
     let _ = writeln!(o, "# min_score = 0.3   # 印の行と似ている度合いの下限");
     let _ = writeln!(o, "# max       = 30    # 出す候補の数の上限");
 }

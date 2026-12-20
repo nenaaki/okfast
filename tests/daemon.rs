@@ -198,24 +198,34 @@ fn daemon_matches_local_and_sees_changes() {
 }
 
 #[test]
-fn stale_via_daemon_matches_local() {
-    let env = Env::new("stale");
-    // 試験用のバンドルに stale の材料を足す（印の行・写し・設定）
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stale");
+fn drift_via_daemon_matches_local() {
+    let env = Env::new("drift");
+    // 試験用のバンドルに drift の材料を足す（印の行・写し・設定）
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/drift");
     let _ = std::fs::remove_dir_all(&env.root);
     copy_dir(&src, &env.root);
-    let local = env.okfast(&["--no-daemon", "stale"]);
-    let _ = env.okfast(&["stale"]);
+    let local = env.okfast(&["--no-daemon", "drift"]);
+    let _ = env.okfast(&["drift"]);
     env.wait_ready();
-    let via = env.okfast(&["--stats", "stale"]);
+    let via = env.okfast(&["--stats", "drift"]);
     let err = String::from_utf8_lossy(&via.stderr);
     assert!(err.contains("常駐プロセスで実行"), "{err}");
     assert_eq!(stdout(&via), stdout(&local));
     assert!(stdout(&via).contains("候補 2"), "{}", stdout(&via));
     for args in [
-        &["stale", "--json"][..],
-        &["stale", "--path", "notes/**", "-n", "1"],
-        &["stale", "--min-score", "0.75", "--all"],
+        &["drift", "--json"][..],
+        &["drift", "--path", "notes/**", "-n", "1"],
+        &["drift", "--min-score", "0.75", "--all"],
+        &["stale", "--at", "2026-12-01"],
+        &[
+            "stale",
+            "--at",
+            "2026-09-01T00:00:00+09:00",
+            "--within",
+            "30d",
+            "--json",
+        ],
+        &["stale", "--path", "notes/**", "--all"],
     ] {
         let mut no = vec!["--no-daemon"];
         no.extend_from_slice(args);
@@ -235,7 +245,7 @@ fn stale_via_daemon_matches_local() {
         ),
     )
     .unwrap();
-    let o = env.okfast(&["stale", "--json"]);
+    let o = env.okfast(&["drift", "--json"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&o)).unwrap();
     assert_eq!(v["marks"], 4);
     assert_eq!(v["total_candidates"], 1);

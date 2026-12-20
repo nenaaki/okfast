@@ -237,6 +237,62 @@ pub fn parse_timestamp(s: &str) -> Option<Timestamp> {
     Some(Timestamp { secs, nanos, date })
 }
 
+impl Timestamp {
+    /// UTC の秒（と端数）から作る。日付は UTC の日付。
+    pub fn from_secs(secs: i64, nanos: u32) -> Self {
+        let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+        Timestamp {
+            secs,
+            nanos,
+            date: y * 10000 + m * 100 + d,
+        }
+    }
+
+    /// 今の時刻。
+    pub fn now() -> Self {
+        let d = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Self::from_secs(
+            i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+            d.subsec_nanos(),
+        )
+    }
+
+    /// UTC の `YYYY-MM-DDTHH:MM:SSZ`（秒の端数は切り捨てる）。
+    pub fn to_utc_string(&self) -> String {
+        let (y, m, d) = civil_from_days(self.secs.div_euclid(86_400));
+        let t = self.secs.rem_euclid(86_400);
+        format!(
+            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+            t / 3600,
+            t % 3600 / 60,
+            t % 60
+        )
+    }
+}
+
+/// 1970-01-01 からの日数を（年, 月, 日）にする（[`days_from_civil`] の逆。0 年より前は 0 年 1 月 1 日にする）。
+fn civil_from_days(days: i64) -> (u32, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    if y < 0 {
+        return (0, 1, 1);
+    }
+    (
+        u32::try_from(y).unwrap_or(u32::MAX),
+        u32::try_from(m).unwrap_or(1),
+        u32::try_from(d).unwrap_or(1),
+    )
+}
+
 /// 1970-01-01 からの日数（先発グレゴリオ暦）。
 fn days_from_civil(year: u32, month: u32, day: u32) -> i64 {
     let y = i64::from(year) - i64::from(month <= 2);
@@ -579,6 +635,13 @@ mod tests {
         assert_eq!(
             t("2026-06-30T19:00:00-05:00").unwrap().secs,
             t("2026-07-01T00:00:00z").unwrap().secs
+        );
+        let x = t("2026-07-01T09:30:05+09:00").unwrap();
+        assert_eq!(x.to_utc_string(), "2026-07-01T00:30:05Z");
+        assert_eq!(Timestamp::from_secs(x.secs, 0).date, 20260701);
+        assert_eq!(
+            Timestamp::from_secs(t("2024-02-29").unwrap().secs - 1, 0).to_utc_string(),
+            "2024-02-28T23:59:59Z"
         );
         let f = t("2026-06-30T14:00:00.25Z").unwrap();
         assert_eq!(f.nanos, 250_000_000);
