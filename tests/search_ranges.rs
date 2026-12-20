@@ -437,12 +437,12 @@ fn topic_pages_raise_scores_instead_of_coming_first() {
 
 #[test]
 fn topic_idf_pages_weighs_terms_by_topic_pages() {
-    // 「与信」は本文の多くの行に出る（行の idf は軽い）が、題名に入るのは 1 ページだけ。
+    // 「保守」は本文の多くの行に出る（行の idf は軽い）が、題名に入るのは 1 ページだけ。
     // 「経緯」は本文に 1 行だけ（行の idf は重い）だが、多くのページの説明に入る
-    let credit = "---\ntype: Note\ntitle: 与信管理\n---\n# 概要\n与信の枠。\n与信の審査。\n与信の見直し。\n与信の上限。\n\n## 経緯\n与信の枠を決めた。\n";
+    let credit = "---\ntype: Note\ntitle: 保守契約\n---\n# 概要\n保守の枠。\n保守の審査。\n保守の見直し。\n保守の上限。\n\n## 経緯\n保守の枠を決めた。\n";
     let meeting = |n: u32| {
         format!(
-            "---\ntype: Meeting\ntitle: 定例 {n}\ndescription: 経緯の記録\n---\n# 議事\n与信の話。\n"
+            "---\ntype: Meeting\ntitle: 定例 {n}\ndescription: 経緯の記録\n---\n# 議事\n保守の話。\n"
         )
     };
     let filler = format!("{FM}# 本文\n別の話。\n");
@@ -463,12 +463,12 @@ fn topic_idf_pages_weighs_terms_by_topic_pages() {
     let keys = "[search]\ntopic_keys = [\"title\", \"description\"]\n";
     let first = |v: &Value| v["topics"][0]["rel"].as_str().unwrap().to_string();
     // 既定（lines）では、説明に「経緯」と書いただけのページが主題のページの 1 位になる
-    let v = json(&root, keys, &["与信", "経緯"], SearchOptions::default());
+    let v = json(&root, keys, &["保守", "経緯"], SearchOptions::default());
     assert!(first(&v).starts_with('m'), "{v}");
     let lines = json(
         &root,
         &format!("{keys}topic_idf = \"lines\"\n"),
-        &["与信", "経緯"],
+        &["保守", "経緯"],
         SearchOptions::default(),
     );
     assert_eq!(v, lines);
@@ -476,7 +476,7 @@ fn topic_idf_pages_weighs_terms_by_topic_pages() {
     let v = json(
         &root,
         &format!("{keys}topic_idf = \"pages\"\n"),
-        &["与信", "経緯"],
+        &["保守", "経緯"],
         SearchOptions::default(),
     );
     assert_eq!(first(&v), "credit.md", "{v}");
@@ -1286,16 +1286,16 @@ fn timeline_follows_superseded_chain() {
 
 #[test]
 fn families_keep_the_topic_of_split_pages() {
-    let conclusion = "# 現在の結論\n与信の上限は 100 万円。\n";
-    let history = "# 経緯\n与信の話 1。\n与信の話 2。\n与信の話 3。\n与信の話 4。\n与信の話 5。\n";
-    let meeting = "---\ntype: Meeting\ntitle: 与信の定例\n---\n# 現在の結論\n与信の確認 1。\n与信の確認 2。\n与信の確認 3。\n";
-    let one = format!("---\ntype: Req\ntitle: 与信管理\n---\n{conclusion}\n{history}");
+    let conclusion = "# 現在の結論\n保守の上限は 100 万円。\n";
+    let history = "# 経緯\n保守の話 1。\n保守の話 2。\n保守の話 3。\n保守の話 4。\n保守の話 5。\n";
+    let meeting = "---\ntype: Meeting\ntitle: 保守の定例\n---\n# 現在の結論\n保守の確認 1。\n保守の確認 2。\n保守の確認 3。\n";
+    let one = format!("---\ntype: Req\ntitle: 保守契約\n---\n{conclusion}\n{history}");
     let root1 = bundle_dir(
         "familyone",
         &[("req/credit.md", &one), ("meet.md", meeting)],
     );
-    let split = format!("---\ntype: Req\ntitle: 与信管理\n---\n{conclusion}");
-    let hist = format!("---\ntype: Req\ntitle: 与信管理の経緯\n---\n{history}");
+    let split = format!("---\ntype: Req\ntitle: 保守契約\n---\n{conclusion}");
+    let hist = format!("---\ntype: Req\ntitle: 保守契約の経緯\n---\n{history}");
     let root2 = bundle_dir(
         "familysplit",
         &[
@@ -1330,12 +1330,12 @@ fn families_keep_the_topic_of_split_pages() {
     };
 
     // 分ける前: 結論のページが 1 位で、その「現在の結論」を必ず読む
-    let before = json(&root1, must, &["与信"], SearchOptions::default());
+    let before = json(&root1, must, &["保守"], SearchOptions::default());
     assert_eq!(topics(&before)[0].0, "req/credit.md", "{before}");
     assert_eq!(must_of(&before), vec![("req/credit.md".to_string(), 5)]);
 
     // 分けたあと、家族の宣言がなければ、当たりの多い経緯のページが 1 位になり、結論が落ちる
-    let v = json(&root2, must, &["与信"], SearchOptions::default());
+    let v = json(&root2, must, &["保守"], SearchOptions::default());
     assert_eq!(
         topics(&v)[0],
         ("req/credit_経緯.md".to_string(), Value::Null),
@@ -1347,7 +1347,7 @@ fn families_keep_the_topic_of_split_pages() {
     let v = json(
         &root2,
         &format!("{must}{fams}"),
-        &["与信"],
+        &["保守"],
         SearchOptions::default(),
     );
     let fam = Value::from("req/credit.md");
@@ -1362,7 +1362,7 @@ fn families_keep_the_topic_of_split_pages() {
     );
     assert_eq!(must_of(&v), must_of(&before));
     let two = format!("{}{fams}", must.replace("topics = 1", "topics = 2"));
-    let v = json(&root2, &two, &["与信"], SearchOptions::default());
+    let v = json(&root2, &two, &["保守"], SearchOptions::default());
     assert_eq!(
         must_of(&v),
         vec![("req/credit.md".to_string(), 5), ("meet.md".to_string(), 5)],
@@ -1387,7 +1387,7 @@ fn families_keep_the_topic_of_split_pages() {
     assert_eq!(must_of(&v), vec![("req/credit.md".to_string(), 5)]);
 
     // 文字の出力では、付随するページを代表のページに「＋」でつなぐ
-    let (_, out) = run(&root2, fams, &["与信"], SearchOptions::default());
+    let (_, out) = run(&root2, fams, &["保守"], SearchOptions::default());
     assert!(
         out.contains("主題のページ（点を上げる）: req/credit.md ＋ req/credit_経緯.md, meet.md"),
         "{out}"
@@ -1404,15 +1404,15 @@ fn families_share_the_dictionary_boost() {
         &[
             (
                 "glossary.md",
-                "---\ntype: Glossary\n---\n| 概念 | 呼び名 | 主題のページ |\n|---|---|---|\n| 与信 | 信用枠 | [与信管理](req/credit.md) |\n",
+                "---\ntype: Glossary\n---\n| 概念 | 呼び名 | 主題のページ |\n|---|---|---|\n| 保守 | サポート枠 | [保守契約](req/credit.md) |\n",
             ),
             (
                 "req/credit.md",
-                "---\ntype: Req\ntitle: 枠の管理\n---\n# 結論\n信用枠を決めた。\n",
+                "---\ntype: Req\ntitle: 枠の管理\n---\n# 結論\nサポート枠を決めた。\n",
             ),
             (
                 "req/credit_経緯.md",
-                "---\ntype: Req\ntitle: 経緯\n---\n# 経緯\n信用枠の話。\n",
+                "---\ntype: Req\ntitle: 経緯\n---\n# 経緯\nサポート枠の話。\n",
             ),
         ],
     );
@@ -1425,12 +1425,12 @@ fn families_share_the_dictionary_boost() {
             .map(|t| t["rel"].as_str().unwrap().to_string())
             .collect()
     };
-    let v = json(&root, dict, &["与信"], SearchOptions::default());
+    let v = json(&root, dict, &["保守"], SearchOptions::default());
     assert_eq!(rels(&v), vec!["req/credit.md"], "{v}");
     let v = json(
         &root,
         &format!("{dict}[families]\nsuffix = [\"_経緯\"]\n"),
-        &["与信"],
+        &["保守"],
         SearchOptions::default(),
     );
     assert_eq!(rels(&v), vec!["req/credit.md", "req/credit_経緯.md"], "{v}");
