@@ -752,6 +752,16 @@ fn write_search_ranges(o: &mut String, bundle: &Bundle) {
         "# open_issues = {{ type = \"<type>\", unresolved = {{ key = \"<キー>\", value = false }}, link_key = \"<効く先を指すキー>\" }}"
     );
     let _ = writeln!(o);
+    let _ = writeln!(
+        o,
+        "# ほかのページから作った一覧（1 行 1 ページの表）。行に当たったら、リンク先のページの範囲に置き換える"
+    );
+    let _ = writeln!(o, "# [search.derived]");
+    let _ = writeln!(
+        o,
+        "# pages = [{{ path = \"<一覧のページ>\", link_column = <元のページへのリンクの列（1 から）> }}]"
+    );
+    let _ = writeln!(o);
     let (deprecated, other) =
         bundle
             .pages

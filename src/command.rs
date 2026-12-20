@@ -951,6 +951,14 @@ fn search_ranges(
         let _ = writeln!(out, "{title}");
         for (i, rg) in items {
             print_range(rg, cfg, bodies[i], out);
+            if !rg.also.is_empty() {
+                let items: Vec<String> = rg
+                    .also
+                    .iter()
+                    .map(|(rel, a, b)| format!("{rel}:{a}-{b}"))
+                    .collect();
+                let _ = writeln!(out, "  ＝ 同じ文: {}", items.join(", "));
+            }
             if let Some(f) = &follows[i] {
                 let _ = writeln!(out, "  {}", f.describe());
             }
@@ -1204,24 +1212,19 @@ fn follow_of<'a>(
         match best {
             Some(x) => (page.rel.as_str(), x.from, x.to, x.heading),
             None => {
-                // ページの冒頭: 最初の節から、見出しだけでない節の終わりまで（max_lines 行まで）
+                // ページの冒頭
                 let o = page.outline();
                 let first = page.body_line();
-                match o.sections.first() {
-                    Some(s) => {
-                        let end = o
-                            .sections
-                            .iter()
-                            .find(|x| x.len() > 1 || x.heading.is_none())
-                            .map_or(s.end, |x| x.end);
-                        let end = end.min(s.start + cfg.sections.max_lines.max(1) - 1);
-                        (
-                            page.rel.as_str(),
-                            first + s.start,
-                            first + end,
-                            s.heading.map(|h| o.headings[h].text.as_str()),
-                        )
-                    }
+                match ranges::head_span(page, cfg.sections.max_lines) {
+                    Some((start, end)) => (
+                        page.rel.as_str(),
+                        first + start,
+                        first + end,
+                        o.sections
+                            .first()
+                            .and_then(|s| s.heading)
+                            .map(|h| o.headings[h].text.as_str()),
+                    ),
                     None => (page.rel.as_str(), first, first, None),
                 }
             }
@@ -1408,6 +1411,7 @@ fn print_ranges_json(
         status: Option<String>,
         superseded_by: Option<JFollow<'a>>,
         open_issue: Option<&'a str>,
+        also: Vec<String>,
         hits: Vec<JHit<'a>>,
         body: Option<Vec<JLine<'a>>>,
         body_over_limit: bool,
@@ -1490,6 +1494,11 @@ fn print_ranges_json(
                 }),
             }),
             open_issue: x.open_issue,
+            also: x
+                .also
+                .iter()
+                .map(|(rel, a, b)| format!("{rel}:{a}-{b}"))
+                .collect(),
             hits: x
                 .hits
                 .iter()

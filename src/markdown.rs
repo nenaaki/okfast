@@ -83,7 +83,7 @@ fn is_separator(cells: &[String]) -> bool {
 }
 
 /// `| a | b \| c |` → ["a", "b | c"]
-fn split_row(line: &str) -> Vec<String> {
+pub(crate) fn split_row(line: &str) -> Vec<String> {
     let inner = line.strip_prefix('|').unwrap_or(line);
     let inner = inner.strip_suffix('|').unwrap_or(inner);
     let mut cells = Vec::new();

@@ -240,6 +240,9 @@ pub struct SearchConfig {
     /// ページの状態（OKF 0.3 §5.4 の `status`・`superseded_by`）の扱い。
     #[serde(default)]
     pub status: StatusConfig,
+    /// ほかのページから作られたページ（決定の一覧など）。
+    #[serde(default)]
+    pub derived: DerivedConfig,
 }
 
 impl Default for SearchConfig {
@@ -254,6 +257,7 @@ impl Default for SearchConfig {
             must_read: MustReadConfig::default(),
             timeline: TimelineConfig::default(),
             status: StatusConfig::default(),
+            derived: DerivedConfig::default(),
         }
     }
 }
@@ -308,6 +312,10 @@ pub struct SectionsConfig {
     /// BM25 の b（行の長さの補正。0 なら長さによらない、1 なら長さに比例して軽くする）。
     #[serde(default = "default_b")]
     pub b: f64,
+    /// 同じ文の範囲（当たった行の中身が上位の範囲の本文にすべて含まれるもの）を、上位・新しい記録の枠を使わず、
+    /// 上位の範囲の `also` に回す。
+    #[serde(default = "default_true")]
+    pub merge_same: bool,
 }
 
 impl Default for SectionsConfig {
@@ -321,6 +329,7 @@ impl Default for SectionsConfig {
             tf: TermFrequency::default(),
             k1: default_k1(),
             b: default_b(),
+            merge_same: true,
         }
     }
 }
@@ -417,6 +426,25 @@ impl KeyValue {
             v => v.to_string(),
         }
     }
+}
+
+/// ほかのページから作られたページの宣言。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedConfig {
+    /// 表の 1 行が 1 ページから作られたページ。
+    #[serde(default)]
+    pub pages: Vec<DerivedPage>,
+}
+
+/// 表の行が、ある列のリンク先のページから作られたページ。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DerivedPage {
+    /// ページの glob。
+    pub path: String,
+    /// 元のページへのリンクがある列（1 始まり）。セルの最初のリンクを使う。
+    pub link_column: usize,
 }
 
 /// ページの状態（OKF 0.3 §5.4）の扱い。キーの名前は仕様で決まっているので、宣言しなくても効く。
@@ -617,6 +645,12 @@ impl Config {
                     "[search.timeline] superseded の「{p}」は読めない（{{date}} のほかに文字が要り、{{date}} は 1 つまで）"
                 )));
             }
+        }
+        if let Some(d) = c.search.derived.pages.iter().find(|d| d.link_column == 0) {
+            return Err(err(format!(
+                "[search.derived] pages の link_column は 1 から数える（path = \"{}\"）",
+                d.path
+            )));
         }
         if tl.chain_max == 0 {
             return Err(err(

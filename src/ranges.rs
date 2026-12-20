@@ -21,6 +21,7 @@ use crate::aliases::Dictionary;
 use crate::bundle::{Bundle, Page};
 use crate::config::{SearchConfig, SectionScore, TermFrequency, TopicIdf};
 use crate::dates::{self, Date};
+use crate::dedupe;
 use crate::error::Result;
 use crate::families::Families;
 use crate::markdown::{PathTarget, resolve_path};
@@ -112,6 +113,8 @@ pub struct Range<'a> {
     pub kind: Kind,
     /// 未解決のページ（`[search.must_read] open_issues`）として必ず読む範囲なら、効く先の主題のページ。
     pub open_issue: Option<&'a str>,
+    /// この範囲にまとめた同じ文の範囲と、置き換えた作られたページの行（相対パス, 最初の行, 最後の行）。
+    pub also: Vec<(&'a str, usize, usize)>,
 }
 
 impl<'a> Range<'a> {
@@ -634,13 +637,109 @@ pub fn search_ranges<'a>(
         }
     }
 
-    // 候補
-    let mut cands: Vec<Range<'a>> = pages
+    // 作られたページ（[search.derived]）: 表の行の、link_column のセルの最初のリンク先（元のページ）
+    let derived: Vec<(globset::GlobMatcher, usize)> = cfg
+        .derived
+        .pages
         .iter()
-        .filter(|p| !p.excluded)
-        .flat_map(&ranges_of)
-        .filter(|c| !must.iter().any(|m| m.overlaps(c)))
-        .collect();
+        .map(|d| Ok((compile_glob(&d.path)?.compile_matcher(), d.link_column)))
+        .collect::<Result<_>>()?;
+    let derived_col =
+        |rel: &str| -> Option<usize> { derived.iter().find(|(g, _)| g.is_match(rel)).map(|x| x.1) };
+    let source_of = |rel: &str, text: &str, col: usize| -> Option<&'a Page> {
+        let t = text.trim();
+        if !t.starts_with('|') {
+            return None;
+        }
+        let cells = crate::markdown::split_row(t);
+        let target = crate::markdown::link_targets(cells.get(col - 1)?, rel)
+            .into_iter()
+            .next()?;
+        let page = bundle.page(&target)?;
+        (page.rel != rel && !is_excluded(&page.rel)).then_some(page)
+    };
+    // 元のページで当たりのないもの（冒頭を範囲にする）
+    let derived_stubs: Vec<PageHits<'a>> = {
+        let mut v: Vec<&'a Page> = Vec::new();
+        for p in pages.iter().filter(|p| !p.excluded) {
+            let Some(col) = derived_col(p.rel) else {
+                continue;
+            };
+            for h in &p.hits {
+                if let Some(src) = source_of(p.rel, h.text, col) {
+                    if !pages.iter().any(|x| x.rel == src.rel)
+                        && !v.iter().any(|x| x.rel == src.rel)
+                    {
+                        v.push(src);
+                    }
+                }
+            }
+        }
+        v.into_iter()
+            .map(|page| PageHits {
+                rel: page.rel.as_str(),
+                page,
+                boosted: false,
+                share: 0.0,
+                hits: Vec::new(),
+                per_term: Vec::new(),
+                dates: None,
+                excluded: false,
+            })
+            .collect()
+    };
+
+    // 候補
+    let mut cands: Vec<Range<'a>> = Vec::new();
+    let mut replaced: Vec<(&'a Page, Range<'a>)> = Vec::new();
+    for p in pages.iter().filter(|p| !p.excluded) {
+        let Some(col) = derived_col(p.rel) else {
+            cands.extend(ranges_of(p));
+            continue;
+        };
+        // 作られたページは行ごとに。元のページへのリンクがある行は、元のページの範囲に置き換える
+        for rg in page_ranges(p, 0, 0, n_terms, score_mode) {
+            // 必ず読む範囲に出した行は、置き換えに使わない
+            if must.iter().any(|m| m.overlaps(&rg)) {
+                continue;
+            }
+            match rg.hits.first().and_then(|h| source_of(p.rel, h.text, col)) {
+                Some(src) => replaced.push((src, rg)),
+                None => cands.push(rg),
+            }
+        }
+    }
+    for (src, row) in replaced {
+        // 元のページの範囲が候補にあれば、点のいちばん高いものにまとめる（枠は 1 つ）
+        if let Some(best) = cands
+            .iter_mut()
+            .filter(|c| c.rel == src.rel)
+            .max_by(|a, b| a.score.total_cmp(&b.score).then(b.from.cmp(&a.from)))
+        {
+            best.score = best.score.max(row.score);
+            best.date = best.date.or(row.date);
+            best.also.push((row.rel, row.from, row.to));
+            continue;
+        }
+        // なければ、元のページの冒頭を範囲にする
+        let Some(sp) = pages
+            .iter()
+            .chain(&derived_stubs)
+            .find(|x| x.rel == src.rel)
+        else {
+            cands.push(row);
+            continue;
+        };
+        let Some(mut rg) = head_range(sp, cfg.sections.max_lines, n_terms, score_mode) else {
+            cands.push(row);
+            continue;
+        };
+        rg.score = row.score;
+        rg.date = rg.date.or(row.date);
+        rg.also.push((row.rel, row.from, row.to));
+        cands.push(rg);
+    }
+    cands.retain(|c| !must.iter().any(|m| m.overlaps(c)));
     let total_ranges_pages = pages.iter().filter(|p| !p.excluded).count();
     if let Some(since) = opt.since {
         cands.retain(|c| c.date.is_some_and(|d| d >= since));
@@ -666,11 +765,46 @@ pub fn search_ranges<'a>(
     let limit = |n: usize| if n == 0 { usize::MAX } else { n };
     let (top, per_page) = (limit(opt.top), limit(opt.per_page));
     let mut chosen = vec![false; cands.len()];
+    // 同じ文の範囲（merge_same）: まとめた先（必ず読む範囲か候補の添え字）
+    #[derive(Clone, Copy)]
+    enum Into {
+        Must(usize),
+        Cand(usize),
+    }
+    let merge_same = cfg.sections.merge_same;
+    let mut merged: Vec<Option<Into>> = vec![None; cands.len()];
+    let must_texts: Vec<String> = if merge_same {
+        must.iter()
+            .map(|m| dedupe::text(m.body().map(|x| x.1)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut cand_texts: Vec<(usize, String)> = Vec::new();
+    let covering = |c: &Range<'a>, cand_texts: &[(usize, String)]| -> Option<Into> {
+        let u = dedupe::units(c.hits.iter().map(|h| h.text));
+        if u.is_empty() {
+            return None;
+        }
+        if let Some(k) = must_texts.iter().position(|t| dedupe::covered(&u, t)) {
+            return Some(Into::Must(k));
+        }
+        cand_texts
+            .iter()
+            .find(|(_, t)| dedupe::covered(&u, t))
+            .map(|(k, _)| Into::Cand(*k))
+    };
     let mut per: HashMap<&str, usize> = HashMap::new();
     let mut n_top = 0;
     for (i, c) in cands.iter().enumerate() {
         if n_top >= top {
             break;
+        }
+        if merge_same {
+            if let Some(t) = covering(c, &cand_texts) {
+                merged[i] = Some(t);
+                continue;
+            }
         }
         let k = per.entry(c.rel).or_default();
         if *k >= per_page {
@@ -679,6 +813,9 @@ pub fn search_ranges<'a>(
         *k += 1;
         chosen[i] = true;
         n_top += 1;
+        if merge_same {
+            cand_texts.push((i, dedupe::text(c.body().map(|x| x.1))));
+        }
     }
     let mut recent_idx: Vec<usize> = Vec::new();
     if !opt.sort_date && opt.recent > 0 {
@@ -689,7 +826,7 @@ pub fn search_ranges<'a>(
             cfg.recent.pool
         };
         let mut idx: Vec<usize> = (0..cands.len())
-            .filter(|&i| !chosen[i])
+            .filter(|&i| !chosen[i] && merged[i].is_none())
             .take(pool)
             .filter(|&i| cands[i].date.is_some())
             .collect();
@@ -705,19 +842,47 @@ pub fn search_ranges<'a>(
             if recent_idx.len() >= opt.recent {
                 break;
             }
+            if merge_same {
+                if let Some(t) = covering(&cands[i], &cand_texts) {
+                    merged[i] = Some(t);
+                    continue;
+                }
+            }
             let k = per.entry(cands[i].rel).or_default();
             if *k >= per_page {
                 continue;
             }
             *k += 1;
             recent_idx.push(i);
+            if merge_same {
+                cand_texts.push((i, dedupe::text(cands[i].body().map(|x| x.1))));
+            }
         }
     }
 
+    // まとめた範囲を、まとめた先の also に添える
+    for (i, t) in merged.iter().enumerate() {
+        let Some(t) = t else { continue };
+        let c = &cands[i];
+        let mut also = vec![(c.rel, c.from, c.to)];
+        also.extend(c.also.iter().copied());
+        match *t {
+            Into::Must(k) => must[k].also.extend(also),
+            Into::Cand(k) => {
+                let (lo, hi) = if k < i { (k, i) } else { (i, k) };
+                let (a, b) = cands.split_at_mut(hi);
+                let target = if k < i { &mut a[lo] } else { &mut b[0] };
+                target.also.extend(also);
+            }
+        }
+    }
     let mut ranges = must;
     let mut rest = Vec::new();
     let mut recent: Vec<Option<Range<'a>>> = vec![None; recent_idx.len()];
     for (i, mut c) in cands.into_iter().enumerate() {
+        if merged[i].is_some() {
+            continue;
+        }
         if chosen[i] {
             c.kind = Kind::Top;
             ranges.push(c);
@@ -880,5 +1045,37 @@ fn make_range<'a>(
         topic: p.share,
         kind: Kind::Top,
         open_issue: None,
+        also: Vec::new(),
     }
+}
+
+/// ページの冒頭の範囲（本文の 0 始まりの最初の行, 最後の行）: 最初の節から、見出しだけでない最初の節の
+/// 終わりまで（`max_lines` 行まで）。節がなければ `None`。
+pub fn head_span(page: &Page, max_lines: usize) -> Option<(usize, usize)> {
+    let o = page.outline();
+    let s = o.sections.first()?;
+    let end = o
+        .sections
+        .iter()
+        .find(|x| x.len() > 1 || x.heading.is_none())
+        .map_or(s.end, |x| x.end);
+    Some((s.start, end.min(s.start + max_lines.max(1) - 1)))
+}
+
+/// ページの冒頭（[`head_span`]）の範囲。
+fn head_range<'a>(
+    p: &PageHits<'a>,
+    max_lines: usize,
+    n_terms: usize,
+    mode: SectionScore,
+) -> Option<Range<'a>> {
+    let (start, end) = head_span(p.page, max_lines)?;
+    let o = p.page.outline();
+    let first = o.sections.first()?;
+    let s = crate::sections::Section {
+        start,
+        end,
+        heading: first.heading,
+    };
+    Some(make_range(p, start, end, &s, n_terms, mode))
 }
