@@ -141,6 +141,7 @@ pub fn check(bundle: &Bundle, config: &Config, config_path: Option<&Path>) -> Re
     check_search(bundle, config, &mut report)?;
     check_search_ranges(bundle, config, &mut report)?;
     check_drift(config, &mut report);
+    check_families(bundle, config, &mut report);
     Ok(report)
 }
 
@@ -887,6 +888,39 @@ fn check_search_ranges(bundle: &Bundle, config: &Config, report: &mut Report) ->
 }
 
 /// `[drift]`（既定から変えたときだけ）。
+/// `[families]` の宣言でつながったページの数と、つなぎ先の見つからない値。
+fn check_families(bundle: &Bundle, config: &Config, report: &mut Report) {
+    let fc = &config.families;
+    if fc.is_empty() {
+        return;
+    }
+    let mut s = SectionBuilder::new(format!(
+        "[families] link_keys = [{}]・suffix = [{}]",
+        fc.link_keys.join(", "),
+        fc.suffix.join(", ")
+    ));
+    let f = crate::families::Families::new(bundle, fc);
+    if f.is_empty() {
+        s.warn("宣言に当たるページの組がない。キーの名前・接尾辞を確かめる");
+    } else {
+        s.info(format!(
+            "代表のページ {}・付随するページ {}",
+            f.representatives(),
+            f.members()
+        ));
+    }
+    for (rel, v) in f.missing.iter().take(10) {
+        s.warn(format!("{rel}: {v} はバンドルの中のページに解決できない"));
+    }
+    if f.missing.len() > 10 {
+        s.warn(format!(
+            "ほか {} 件の値が解決できない",
+            f.missing.len() - 10
+        ));
+    }
+    report.sections.push(s.0);
+}
+
 fn check_drift(config: &Config, report: &mut Report) {
     let st = &config.drift;
     let def = crate::config::DriftConfig::default();

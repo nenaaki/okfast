@@ -1283,3 +1283,163 @@ fn timeline_follows_superseded_chain() {
     assert_eq!(e["latest"], Value::Null);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn families_keep_the_topic_of_split_pages() {
+    let conclusion = "# 現在の結論\n与信の上限は 100 万円。\n";
+    let history = "# 経緯\n与信の話 1。\n与信の話 2。\n与信の話 3。\n与信の話 4。\n与信の話 5。\n";
+    let meeting = "---\ntype: Meeting\ntitle: 与信の定例\n---\n# 現在の結論\n与信の確認 1。\n与信の確認 2。\n与信の確認 3。\n";
+    let one = format!("---\ntype: Req\ntitle: 与信管理\n---\n{conclusion}\n{history}");
+    let root1 = bundle_dir(
+        "familyone",
+        &[("req/credit.md", &one), ("meet.md", meeting)],
+    );
+    let split = format!("---\ntype: Req\ntitle: 与信管理\n---\n{conclusion}");
+    let hist = format!("---\ntype: Req\ntitle: 与信管理の経緯\n---\n{history}");
+    let root2 = bundle_dir(
+        "familysplit",
+        &[
+            ("req/credit.md", &split),
+            ("req/credit_経緯.md", &hist),
+            ("meet.md", meeting),
+        ],
+    );
+    let must = "[search.must_read]\nheadings = [\"現在の結論\"]\ntopics = 1\n";
+    let fams = "[families]\nsuffix = [\"_経緯\"]\n";
+    let topics = |v: &Value| -> Vec<(String, Value)> {
+        v["topics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| (t["rel"].as_str().unwrap().to_string(), t["family"].clone()))
+            .collect()
+    };
+    let must_of = |v: &Value| -> Vec<(String, u64)> {
+        v["ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["must"] == true)
+            .map(|r| {
+                (
+                    r["rel"].as_str().unwrap().to_string(),
+                    r["from"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+
+    // 分ける前: 結論のページが 1 位で、その「現在の結論」を必ず読む
+    let before = json(&root1, must, &["与信"], SearchOptions::default());
+    assert_eq!(topics(&before)[0].0, "req/credit.md", "{before}");
+    assert_eq!(must_of(&before), vec![("req/credit.md".to_string(), 5)]);
+
+    // 分けたあと、家族の宣言がなければ、当たりの多い経緯のページが 1 位になり、結論が落ちる
+    let v = json(&root2, must, &["与信"], SearchOptions::default());
+    assert_eq!(
+        topics(&v)[0],
+        ("req/credit_経緯.md".to_string(), Value::Null),
+        "{v}"
+    );
+    assert!(must_of(&v).iter().all(|m| m.0 != "req/credit.md"), "{v}");
+
+    // 宣言すれば、分ける前と同じ。経緯のページは結論のページのすぐ下で、必ず読む範囲の枠を使わない
+    let v = json(
+        &root2,
+        &format!("{must}{fams}"),
+        &["与信"],
+        SearchOptions::default(),
+    );
+    let fam = Value::from("req/credit.md");
+    assert_eq!(
+        topics(&v),
+        vec![
+            ("req/credit.md".to_string(), fam.clone()),
+            ("req/credit_経緯.md".to_string(), fam.clone()),
+            ("meet.md".to_string(), Value::Null),
+        ],
+        "{v}"
+    );
+    assert_eq!(must_of(&v), must_of(&before));
+    let two = format!("{}{fams}", must.replace("topics = 1", "topics = 2"));
+    let v = json(&root2, &two, &["与信"], SearchOptions::default());
+    assert_eq!(
+        must_of(&v),
+        vec![("req/credit.md".to_string(), 5), ("meet.md".to_string(), 5)],
+        "{v}"
+    );
+
+    // 経緯のページだけが当たっても、代表のページが主題のページの 1 位に入り、必ず読む範囲を出す
+    let v = json(
+        &root2,
+        &format!("{must}{fams}"),
+        &["経緯"],
+        SearchOptions::default(),
+    );
+    assert_eq!(
+        topics(&v),
+        vec![
+            ("req/credit.md".to_string(), fam.clone()),
+            ("req/credit_経緯.md".to_string(), fam.clone()),
+        ],
+        "{v}"
+    );
+    assert_eq!(must_of(&v), vec![("req/credit.md".to_string(), 5)]);
+
+    // 文字の出力では、付随するページを代表のページに「＋」でつなぐ
+    let (_, out) = run(&root2, fams, &["与信"], SearchOptions::default());
+    assert!(
+        out.contains("主題のページ（点を上げる）: req/credit.md ＋ req/credit_経緯.md, meet.md"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&root1);
+    let _ = std::fs::remove_dir_all(&root2);
+}
+
+#[test]
+fn families_share_the_dictionary_boost() {
+    // 辞書の boost が代表のページを指せば、付随するページも主題のページになる
+    let root = bundle_dir(
+        "familyboost",
+        &[
+            (
+                "glossary.md",
+                "---\ntype: Glossary\n---\n| 概念 | 呼び名 | 主題のページ |\n|---|---|---|\n| 与信 | 信用枠 | [与信管理](req/credit.md) |\n",
+            ),
+            (
+                "req/credit.md",
+                "---\ntype: Req\ntitle: 枠の管理\n---\n# 結論\n信用枠を決めた。\n",
+            ),
+            (
+                "req/credit_経緯.md",
+                "---\ntype: Req\ntitle: 経緯\n---\n# 経緯\n信用枠の話。\n",
+            ),
+        ],
+    );
+    let dict = "[[aliases.table]]\npages = { path = \"glossary.md\" }\nconcept = \"概念\"\nnames = \"呼び名\"\nboost = \"主題のページ\"\n[search]\nexclude = [\"glossary.md\"]\n";
+    let rels = |v: &Value| -> Vec<String> {
+        v["topics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["rel"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let v = json(&root, dict, &["与信"], SearchOptions::default());
+    assert_eq!(rels(&v), vec!["req/credit.md"], "{v}");
+    let v = json(
+        &root,
+        &format!("{dict}[families]\nsuffix = [\"_経緯\"]\n"),
+        &["与信"],
+        SearchOptions::default(),
+    );
+    assert_eq!(rels(&v), vec!["req/credit.md", "req/credit_経緯.md"], "{v}");
+    let hist = v["ranges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["rel"] == "req/credit_経緯.md")
+        .unwrap();
+    assert_eq!(hist["boosted"], true, "{v}");
+    let _ = std::fs::remove_dir_all(&root);
+}

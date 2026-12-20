@@ -33,6 +33,8 @@ okfast の版を上げると、互換のない変更が入ることがありま�
 | `okfast stale`（§5.5） | 最新の結論に追いついていない記述の候補（本文からの推測）を出した | `stale_after` を過ぎたページだけを出す。今までの機能は `okfast drift` に移した | 今までの使い方は `stale` を `drift` に読み替える（CLI・MCP のツール名・`Bash(okfast drift:*)` の許可） |
 | 設定 `[stale]` | `min_score`・`max` | `[drift]` に名前を変えた。`[stale]` は知らない節としてエラーになる | `okfast.toml` の `[stale]` を `[drift]` に書き換える |
 | search の JSON | — | 範囲に `stale`（`stale_after` が切れているか書式の誤り）を足した。テキストの範囲の注記にも出す | なし |
+| search の主題のページ | — | `[families]` で、結論のページと経緯のページなどを 1 つの主題として並べられる。JSON の `topics` に `family` を足した（宣言がなければ `null`） | 分けたページがあるなら `[families]` を宣言する（`okfast config init` が提案する） |
+| ライブラリの API | — | `ranges::search_ranges` が `&Families` を取る。`RangeResult::topics` は `Topic`（`rel`・`share`・`family`）の並び | ライブラリから使っているなら `Families::new(&bundle, &config.families)` を渡す |
 | `generated.at` の書式（§5） | 先頭の日付（`2026/01/10` も）を読んだ | RFC 3339 の日時（オフセット必須）か日付（`2026-01-10`）だけを読む。オフセットのない日時は読まない | 年のない日付の年を `generated.at` から決めているなら、書式を §5 にそろえる |
 
 
@@ -173,6 +175,7 @@ notes/meeting.md:6-7［2026-04-01｜§議題］
 - **結果の単位は節**です。節は見出し（`#`〜`######`）の行から次の見出しの手前まで。答えの行に語がなくても、同じ節に当たりがあれば範囲に入ります。40 行（`[search.sections] max_lines`）を超える節は、当たった行の前後 4 行（`window`）だけを切り出し、`節 a-b の一部` と示します
 - **順位は BM25** です。行を 1 つの文書とみなし、ありふれた語は軽く、珍しい語は重く、短い行ほど重く、行の中で何度も出る語ほど重く数えます（回数の効きは頭打ちにする。`[search.sections]` の `tf`・`k1`・`b`）。脚注の定義の行（`[^id]: 出典`）とリンクの行き先（`](...)` の中）は当たりに数えません
 - **主題のページは点を上げます**。題名（`[search] topic_keys` で説明・タグなども足せる）か辞書の boost に当たった語の idf の割合 `share` を取り（`[search] topic_idf = "pages"` なら、語の重さを題名・説明・タグに語が入るページの数で測る）、そのページの行の点に `1 + share` を掛けます。全部の語に当たるページほど強く上がり、ありふれた 1 語だけが当たるページが上位を占めることはありません
+- **分けたページは 1 つの主題として並べます**（`[families]` で宣言したとき）。結論のページと経緯のページ（`<名前>_経緯.md` など）を家族にすると、当たりの多い経緯のページが結論のページを主題のページの上位から押し出さず、必ず読む範囲も結論のページから取ります
 - 範囲の点は、当たった行の点を高い順に並べて 1・1/2・1/4… を掛けて足したもの（`[search.sections] score = "decay"`）。何行にもわたって当たる節が、1 行だけかする節より上に来ます。並びは点の高い順（同点なら日付の新しい順）です
 - **新しい記録**: 上位のあとに、日付の新しい範囲を 4 件（`[search.recent] count`）足します。候補は上位のすぐ下の 60 範囲（`pool`）で、関連度のごく低い予定や「関連」の節は選びません。行の日付をどこから取るか（表の行頭・frontmatter・脚注の出典・見出し）は `date_sources` で宣言します。宣言がなければ足しません。表のセルの日付は、セルが日付で始まるときだけ使います（文の中の予定の日付は使わない）。年のない日付（`MM-DD`）は、ページの `generated.at` の年で読みます
 - **必ず読む範囲**: 主題のページ（`share` の高い順）の上位 2 件（`[search.must_read] topics`）で、見出しが設定の語（`headings`）に当たる節を、関連度によらず先頭に出します。決まったページ（`pages`）の上位の範囲も足せます。1 行 1 件の表なら `window = 0` で当たった行だけを出せます
@@ -190,7 +193,7 @@ notes/meeting.md:6-7［2026-04-01｜§議題］
 ```json
 {"terms":[{"term":"価格","added":[],"conditional":[],"boost":[],"lines":4}],
  "total_lines":4,"total_ranges":3,"total_pages":2,"searched":2,"excluded":0,"exclude":[],"paths":[],
- "topics":[{"rel":"notes/widget.md","topic":1.0}],
+ "topics":[{"rel":"notes/widget.md","topic":1.0,"family":null}],
  "ranges":[{"rel":"notes/widget.md","from":10,"to":16,"title":"Widget Pro","heading":"価格","headings":["概要","価格"],
             "section":[10,16],"partial":false,"date":"2026-03-02","meta":{"credibility":"A"},"score":4.038,"terms":1,
             "boosted":false,"topic":1.0,"must":false,"recent":false,"stale":false,
@@ -210,7 +213,7 @@ notes/meeting.md:6-7［2026-04-01｜§議題］
 - `section` は節全体の行、`partial` は節の一部を切り出したか、`meta` は `show_keys` の値です。`hits` は範囲の中の当たった行すべて（1 行 300 文字まで）
 - `body` は `--body` で返した範囲の本文（行番号つき。1 行 2000 文字まで）、返さなかった範囲では `null`。`body_over_limit` は、本文を求めたが `--body-lines` の上限を超えたので返さなかったか
 - `timeline` は時系列の一覧（日付の新しい順）。`kind` は種類の名前（なければ `null`）、`superseded` は変更の印があるか、`superseded_by` は印の中身 `{date, rel, line}`（変更先の日付と、直接の変更先の行。分からなければ `null`）。`chain` はたどった変更先 `[{date, rel, line}]`（印の行の次から順に。行が決まらなければ `line` が `null`、リンク切れなら `rel` はリンク先のパス）、`chain_end` は止まった理由（`latest`・`no_link`・`not_found`・`broken_link`・`cycle`・`max`。印がなければ `null`）、`latest` は最新の行 `{date, rel, line, kind, text}`（`chain_end` が `latest` のときだけ）
-- `headings` は節の見出しの階層（いちばん上から）、`heading` はその最後の見出しです。`topic` はページの主題の度合い `share`（0〜1）、`boosted` は辞書の boost のリンク先か。`topics` は主題のページを `share` の高い順に並べたもの、`paths` は `--path` の glob です
+- `headings` は節の見出しの階層（いちばん上から）、`heading` はその最後の見出しです。`topic` はページの主題の度合い `share`（0〜1）、`boosted` は辞書の boost のリンク先か。`topics` は主題のページを `share` の高い順に並べたもの（`family` は `[families]` の家族の代表のページ。付随するページは代表のすぐ下）、`paths` は `--path` の glob です
 
 ### 期限の切れたページ（`okfast stale`）
 
@@ -444,6 +447,7 @@ src/ranges.rs       読む範囲を返す検索（節にまとめ、BM25 で順�
 src/timeline.rs     search が返した範囲の、日付つきの行の時系列の一覧（種類・変更の印は設定のパターン。印の行のリンクをたどって最新の行を探す）
 src/stale.rs        stale_after（OKF 0.3 §5.5）を過ぎたページ（okfast stale）
 src/drift.rs        最新の結論に追いついていない記述の候補（okfast drift。同じ出典・中身が似ている・印がない行）
+src/families.rs     ページのまとまり（[families]。代表のページと付随するページ）
 src/eval.rs         検索だけの評価（okfast eval。正解のファイルの問いを search と同じ条件で流して数える）
 src/command.rs      grep・search・aliases・stale・drift・eval の実行と出力（CLI と常駐プロセスで共有）
 src/mcp.rs          MCP サーバー（標準入出力の JSON-RPC。ツールは grep・search・aliases・stale・drift）

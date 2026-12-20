@@ -53,8 +53,9 @@ fn main() {
         recent: cfg.search.recent.count,
         ..Default::default()
     };
+    let fam = okfast::families::Families::new(&bundle, &cfg.families);
     let (ranges_t, rr) = best(5, || {
-        search_ranges(&bundle, &dict, &q, &cfg.search, &ropt).unwrap()
+        search_ranges(&bundle, &dict, &q, &cfg.search, &fam, &ropt).unwrap()
     });
     let (timeline_t, tl) = best(5, || {
         okfast::timeline::timeline(&rr, &bundle, &cfg.search, cfg.search.timeline.max)
