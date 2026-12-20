@@ -61,6 +61,67 @@ pub struct DriftConfig {
     /// 出す候補の数の上限（0 は無制限）。
     #[serde(default = "default_drift_max")]
     pub max: usize,
+    /// 結論の表の時点より新しい節の検査（宣言したときだけ）。
+    #[serde(default)]
+    pub conclusions: Option<ConclusionsConfig>,
+    /// ページ間の依存の検査（宣言したときだけ）。
+    #[serde(default)]
+    pub deps: Option<DepsConfig>,
+}
+
+/// `[drift.conclusions]`: 結論の節（表）の時点と、それより後の見出しの日付を比べる。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConclusionsConfig {
+    /// 結論の節の見出し（見出しの文字がこれで始まる最初の節）。
+    pub heading: String,
+    /// 時点の読み方（順に試す）。`"（{date} 時点）"` のような文字の並び（`{date}` が日付）か、
+    /// `{ column = "時点" }`（節の表のその列の日付のいちばん新しいもの）。
+    pub as_of: Vec<AsOf>,
+    /// 見出しにこの語のどれかを含む節は、日付を見ない（「予定」など）。
+    #[serde(default)]
+    pub skip_headings: Vec<String>,
+    /// 空でなければ、この glob に当たるページだけを見る。
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
+/// 結論の節の時点の読み方。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum AsOf {
+    /// 文字の並び（`{date}` が日付）。
+    Pattern(String),
+    /// 表の列。
+    Column {
+        /// 列の見出し。
+        column: String,
+    },
+}
+
+/// `[drift.deps]`: 前提のページの `generated.at` が、それを前提にするページより新しいものを出す。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepsConfig {
+    /// ページが前提にするページを指すキー（パスの欄）。
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// 向きが逆のキー（このページが変わると、値のページに響く）。
+    #[serde(default)]
+    pub reverse: Vec<String>,
+    /// `resource`・`sources[].resource`（OKF 0.3 §5.1・§6.2）がバンドルの中のページなら、前提にする。
+    #[serde(default)]
+    pub sources: bool,
+    /// この日数までの差は見逃す。
+    #[serde(default = "default_grace_days")]
+    pub grace_days: f64,
+    /// 前提のページがこの glob に当たる依存は見ない。
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+fn default_grace_days() -> f64 {
+    1.0
 }
 
 impl Default for DriftConfig {
@@ -68,6 +129,8 @@ impl Default for DriftConfig {
         DriftConfig {
             min_score: default_drift_min_score(),
             max: default_drift_max(),
+            conclusions: None,
+            deps: None,
         }
     }
 }

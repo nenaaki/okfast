@@ -27,7 +27,9 @@ okfast の版を上げると、互換のない変更が入ることがありま�
 | search の順位（OKF 0.3 §5.4） | `status` を見なかった | `status: deprecated` と一覧にない値のページは、行の点と主題の度合いに 0.5 を掛ける（`[search.status] demote`）。`deprecated` の範囲には `superseded_by` の置き換え先を添える | 今までの順位にするなら `[search.status] demote = 1.0` |
 | search の出力 | — | JSON の範囲に `status`・`superseded_by`・`open_issue` を足した。テキストの範囲の注記に `status: …`・`未解決: … に効く`、範囲の下に `→ 置き換え先…` の行が加わる | 出力を読むプログラムを確かめる |
 | 同じ文の範囲 | 別々の範囲として上位の枠を使った | 当たった行の中身が上位の範囲の本文に含まれる範囲は、枠を使わず `also` にまとめる（`[search.sections] merge_same`。JSON の範囲に `also`、テキストは `＝ 同じ文: …`） | 今までどおりにするなら `merge_same = false` |
-| ライブラリの API | — | `ranges::Range` に `open_issue`・`also` を足した | 構造体を直接作っているなら足す |
+| drift の JSON | — | `kinds`・`conclusions`・`undated`・`deps`・`missing` を足した（調べなかった種類は `null`） | なし |
+| 常駐プロセス | — | やりとりの形式を変えた（drift の種類） | 古い版の常駐プロセスとは別になる（自動で起動し直す） |
+| ライブラリの API | — | `ranges::Range` に `open_issue`・`also` を足した。`command::DriftOptions` に `kinds` を足した | 構造体を直接作っているなら足す |
 
 ### 0.7.0: OKF 0.3 に対応し、OKF 0.2 との互換をなくした
 
@@ -298,6 +300,24 @@ decisions.md:10｜| 3/5 | 【結論・3/20に変更】Widget Pro の色は青（
 - 実データ（約 300 ページ、印の行 20）の評価: 同じ結論に印の付いた行が 2 つ以上ある組から 1 つずつ印を外した 17 件のうち、16 件を見つけました（外した行の点は最低 0.44）。外す前の状態の候補は、0.3 以上で 17 件（読んで確かめると約 13 件が本当に古いまま）、0.4 以上で 8 件でした
 - 時間: 同じバンドルで、メモリ上の計算は約 30ms、CLI 全体は常駐プロセスありで約 100ms・なしで約 190ms です
 
+drift は、ほかに 2 つの鮮度の検査を持ちます。どちらも設定に宣言したときだけ調べ、`--kind` で選べます（`marks`・`conclusions`・`deps`。省略時はすべて。MCP の `drift` の `kind` も同じ）。
+
+```sh
+okfast -b <root> drift --kind conclusions       # 結論の節より新しい節（[drift.conclusions]）
+okfast -b <root> drift --kind deps --json       # 前提が後から変わったページ（[drift.deps]）
+```
+
+```text
+## 結論の節より新しい節（1 ページ。結論の節のあるページ 71・時点の読めないもの 0）
+requirements/price.md:7｜2026-11-01 時点｜14 行目「11/20 の確認会」が 2026-11-20
+## 前提が後から変わったページ（1 ページ・1 件。見た依存 820・先のないもの 0）
+requirements/price.md｜前提 meetings/2026-11-20.md（出典）が 9 日後に更新（2026-11-11 → 2026-11-20）
+```
+
+- **結論の節**（`[drift.conclusions]`）: 「現在の結論」のような節の時点（説明の文の「（2026-11-01 時点）」や表の「時点」の列）を読み、それより後の見出し（「予定」などは除く）と、`[families]` で付随する経緯のページの見出しに、新しい日付がないかを見ます。時点の読めない結論の節も出します
+- **依存**（`[drift.deps]`）: frontmatter のキー（`x-acme-depends-on` など）・向きが逆のキー（`affects` など）・`sources[].resource` から、ページが前提にするページを集め、前提のページの `generated.at` が `grace_days`（既定 1 日）を超えて新しいものを出します。`deprecated` のページは見直さないので出しません。先のない依存も出します
+- 判定はしません。実データ（約 860 ページ）では、取り込みのたびに流していた検査用のスクリプトと同じ候補を出し（結論の節 15 件・依存 50 件。日数まで一致）、時間は常駐プロセスなしで約 0.3 秒（スクリプトは約 1.2 秒）でした
+
 `drift --json` の形:
 
 ```json
@@ -460,6 +480,7 @@ src/status.rs       status と superseded_by（OKF 0.3 §5.4。置き換え先�
 src/dedupe.rs       同じ文の範囲の見分け（search の merge_same）
 src/stale.rs        stale_after（OKF 0.3 §5.5）を過ぎたページ（okfast stale）
 src/drift.rs        最新の結論に追いついていない記述の候補（okfast drift。同じ出典・中身が似ている・印がない行）
+src/freshness.rs    drift の結論の節の時点と、ページ間の依存の検査
 src/families.rs     ページのまとまり（[families]。代表のページと付随するページ）
 src/eval.rs         検索だけの評価（okfast eval。正解のファイルの問いを search と同じ条件で流して数える）
 src/command.rs      grep・search・aliases・stale・drift・eval の実行と出力（CLI と常駐プロセスで共有）

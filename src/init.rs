@@ -808,6 +808,30 @@ fn write_search_ranges(o: &mut String, bundle: &Bundle) {
     let _ = writeln!(o, "# [drift]");
     let _ = writeln!(o, "# min_score = 0.3   # 印の行と似ている度合いの下限");
     let _ = writeln!(o, "# max       = 30    # 出す候補の数の上限");
+    let _ = writeln!(o);
+    let _ = writeln!(
+        o,
+        "# 結論の節（表）の時点より新しい節と、前提が後から変わったページ（okfast drift --kind conclusions,deps）。"
+    );
+    let _ = writeln!(
+        o,
+        "# 見出し・時点の書き方・依存のキーはバンドルの書き方を確かめてから書く"
+    );
+    let _ = writeln!(o, "# [drift.conclusions]");
+    let _ = writeln!(o, "# heading       = \"<結論の節の見出し>\"");
+    let _ = writeln!(
+        o,
+        "# as_of         = [\"（{{date}} 時点）\", {{ column = \"時点\" }}]"
+    );
+    let _ = writeln!(o, "# skip_headings = [\"予定\"]");
+    let _ = writeln!(o, "# [drift.deps]");
+    let _ = writeln!(o, "# keys       = [\"<前提のページを指すキー>\"]");
+    let _ = writeln!(o, "# reverse    = [\"<響く先のページを指すキー>\"]");
+    let _ = writeln!(
+        o,
+        "# sources    = true   # sources[].resource のページも前提にする"
+    );
+    let _ = writeln!(o, "# grace_days = 1");
 }
 
 #[cfg(test)]

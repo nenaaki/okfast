@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// 形式の版。変えたら上げる。
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 const MAGIC_REQ: &[u8; 4] = b"OKFQ";
 const MAGIC_RES: &[u8; 4] = b"OKFR";
 /// 1 フレームの上限（壊れた入力で大きなメモリを取らないため）。
@@ -315,6 +315,7 @@ impl Request {
                                 e.u32(u32::try_from(n).unwrap_or(u32::MAX));
                             }
                         }
+                        e.strs(&opts.kinds);
                     }
                 }
             }
@@ -445,6 +446,7 @@ impl Request {
                                 0 => None,
                                 _ => Some(d.u32()? as usize),
                             },
+                            kinds: d.strs()?,
                         },
                     },
                     _ => return Err(bad()),
@@ -589,6 +591,7 @@ mod tests {
                             paths: vec!["notes/**".into()],
                             min_score: Some("0.4".into()),
                             max: Some(0),
+                            kinds: vec!["deps".into(), "marks".into()],
                         },
                     }),
                 },
