@@ -39,6 +39,7 @@ cargo build --profile profiling   # release 最適化 + デバッグシンボル
 - 計測は PowerShell から行う（Git Bash から起動すると 1 回あたり 100ms 以上上乗せされる）。Windows のプロセス起動は揺れが大きいので、CLI 全体の時間より timing の内訳で比べる
 - キャッシュの形式を変えたら `cache.rs` の `VERSION` を上げる
 - 常駐プロセスとのやりとりの形式を変えたら `daemon/protocol.rs` の `VERSION` を上げる（接続口の名前に入るので、古い版の常駐プロセスとは別になる）。常駐プロセスで実行できるコマンドを足すときは `command.rs` に置き、CLI と常駐プロセスで同じ出力にする（`tests/daemon.rs` で `--no-daemon` と比べる）
+- 検索の順位・範囲・主題のページの選び方を変えるときは、`okfast eval`（正解のファイルで検索だけの評価。書式は `docs/eval.md`）で変更の前後を比べ、数字を添える。実データの正解のファイルはリポジトリに置かない
 - 計測で CLI 全体の時間を比べるときは、常駐あり・なし（`--no-daemon`）を分けて書く。実データでの比較相手は ripgrep（Claude Code の Grep ツールの中身）
 - 試験は `OKFAST_DAEMON_ENDPOINT` と `OKFAST_CACHE_DIR` で、利用者の常駐プロセス・キャッシュと分ける
 - WSL では `/mnt/c` の下のバンドルは対象外（変更の通知が届かない）。WSL 用のバイナリは Windows から `cargo build --release --target x86_64-unknown-linux-musl --config 'target.x86_64-unknown-linux-musl.linker="rust-lld"'` で作る（WSL に C コンパイラがないため）

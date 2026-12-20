@@ -1,4 +1,4 @@
-//! `grep`・`search`・`aliases`・`stale`・`drift` の実行と出力。CLI と常駐プロセスで共有する。
+//! `grep`・`search`・`aliases`・`stale`・`drift`・`eval` の実行と出力。CLI と常駐プロセスで共有する。
 
 use crate::aliases::Dictionary;
 use crate::bundle::Bundle;
@@ -26,6 +26,11 @@ pub enum Command {
         terms: Vec<String>,
         /// 指定。
         opts: SearchOptions,
+    },
+    /// 正解のファイルで、検索だけの評価を流す。
+    Eval {
+        /// 指定。
+        opts: EvalOptions,
     },
     /// `stale_after`（OKF 0.3 §5.5）を過ぎたページを探す。
     Stale {
@@ -164,6 +169,36 @@ impl Default for SearchOptions {
     }
 }
 
+/// eval の指定。パスは絶対パスで渡す（常駐プロセスは別のディレクトリで動く）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EvalOptions {
+    /// 正解のファイル（書式は `docs/eval.md`）。
+    pub gold: String,
+    /// 数える上位の件数（search の `--top`。空なら 5・10・20）。
+    pub ks: Vec<usize>,
+    /// search の `--per-page`（`None` は search の既定）。
+    pub per_page: Option<usize>,
+    /// search の `--recent`（`None` は設定の `[search.recent] count`）。
+    pub recent: Option<usize>,
+    /// search の `--all`。
+    pub all: bool,
+    /// search の `--path`。
+    pub paths: Vec<String>,
+    /// search の `--no-aliases`。
+    pub no_aliases: bool,
+    /// 拾えなかった事実と、主題のページが上位 2 件に入らなかった問いを出す。
+    pub detail: bool,
+    /// 結果を 1 つの JSON で出す。
+    pub json: bool,
+    /// 比べる設定ファイル（同じ正解・同じバンドルで、今の設定と並べる）。
+    pub compare: Option<String>,
+}
+
+impl EvalOptions {
+    /// `ks` の既定。
+    pub const KS: [usize; 3] = [5, 10, 20];
+}
+
 /// stale の出し方。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StaleOptions {
@@ -214,6 +249,7 @@ pub fn run(cmd: &Command, cx: &Context<'_>, out: &mut impl Write) -> Result<u8> 
         Command::Grep { terms, opts } => grep(terms, opts, cx, out),
         Command::Search { terms, opts } => search_ranges(terms, opts, cx, out),
         Command::Stale { opts } => stale(opts, cx, out),
+        Command::Eval { opts } => eval(opts, cx, out),
         Command::Drift { opts } => drift(opts, cx, out),
     }
 }
@@ -1429,6 +1465,225 @@ fn chain_end_reason(end: timeline::ChainEnd, chain: &[timeline::Step<'_>]) -> St
         ChainEnd::Cycle => "変更の連鎖が輪になっている".to_string(),
         ChainEnd::Max => format!("{} 段たどっても印が続く", chain.len()),
     }
+}
+
+fn eval(o: &EvalOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8> {
+    use crate::eval::{self as ev, Gold, SetResult};
+    let src = std::fs::read_to_string(&o.gold).map_err(|e| crate::Error::Io {
+        path: o.gold.clone().into(),
+        source: e,
+    })?;
+    let gold = Gold::parse(&src, cx.bundle)?;
+    let mut ks = if o.ks.is_empty() {
+        EvalOptions::KS.to_vec()
+    } else {
+        o.ks.clone()
+    };
+    ks.sort_unstable();
+    ks.dedup();
+    if ks.contains(&0) {
+        return Err(crate::Error::Query("--k に 0 は使えない".into()));
+    }
+    let opt = ev::Options {
+        ks,
+        per_page: o.per_page,
+        recent: o.recent,
+        include_all: o.all,
+        paths: o.paths.clone(),
+        no_aliases: o.no_aliases,
+    };
+    let a = ev::evaluate(cx.bundle, cx.dict, cx.config, &gold, &opt)?;
+    let b = match &o.compare {
+        None => None,
+        Some(p) => {
+            let cfg = Config::load(std::path::Path::new(p))?;
+            let dict = Dictionary::build(cx.bundle, &cfg.aliases)?;
+            Some(ev::evaluate(cx.bundle, &dict, &cfg, &gold, &opt)?)
+        }
+    };
+    let facts: usize = gold.items.iter().map(|it| it.facts.len()).sum();
+    /// 項目あたりの読む行（四捨五入）。
+    fn per_item(read: usize, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            (read as f64 / n as f64).round() as usize
+        }
+    }
+    if o.json {
+        use serde::Serialize;
+        #[derive(Serialize)]
+        struct Out<'a> {
+            gold: &'a str,
+            items: usize,
+            facts: usize,
+            warnings: &'a [String],
+            ks: &'a [usize],
+            sets: Vec<JSet<'a>>,
+            compare: Option<JCompare<'a>>,
+        }
+        #[derive(Serialize)]
+        struct JCompare<'a> {
+            config: &'a str,
+            sets: Vec<JSet<'a>>,
+        }
+        #[derive(Serialize)]
+        struct JSet<'a> {
+            name: &'a str,
+            items: usize,
+            facts: usize,
+            ks: Vec<JK<'a>>,
+            topic: JTopic<'a>,
+        }
+        #[derive(Serialize)]
+        struct JK<'a> {
+            k: usize,
+            found: usize,
+            read: usize,
+            misses: &'a [String],
+        }
+        #[derive(Serialize)]
+        struct JTopic<'a> {
+            searches: usize,
+            top1: usize,
+            top2: usize,
+            misses: &'a [String],
+        }
+        fn sets(r: &[SetResult]) -> Vec<JSet<'_>> {
+            r.iter()
+                .map(|s| JSet {
+                    name: &s.name,
+                    items: s.items,
+                    facts: s.facts,
+                    ks: s
+                        .ks
+                        .iter()
+                        .map(|k| JK {
+                            k: k.k,
+                            found: k.found,
+                            read: per_item(k.read, s.items),
+                            misses: &k.misses,
+                        })
+                        .collect(),
+                    topic: JTopic {
+                        searches: s.topic.searches,
+                        top1: s.topic.top1,
+                        top2: s.topic.top2,
+                        misses: &s.topic.misses,
+                    },
+                })
+                .collect()
+        }
+        let v = Out {
+            gold: &o.gold,
+            items: gold.items.len(),
+            facts,
+            warnings: &gold.warnings,
+            ks: &opt.ks,
+            sets: sets(&a),
+            compare: o
+                .compare
+                .as_deref()
+                .zip(b.as_deref())
+                .map(|(c, b)| JCompare {
+                    config: c,
+                    sets: sets(b),
+                }),
+        };
+        let _ = serde_json::to_writer(&mut *out, &v);
+        let _ = writeln!(out);
+        return Ok(0);
+    }
+    let _ = writeln!(
+        out,
+        "# eval: {}（項目 {}・正解 {}）",
+        o.gold,
+        gold.items.len(),
+        facts
+    );
+    for w in &gold.warnings {
+        let _ = writeln!(out, "# 警告: {w}");
+    }
+    let name_a = "今の設定";
+    let name_b = o
+        .compare
+        .as_deref()
+        .map(|p| p.rsplit(['/', '\\']).next().unwrap_or(p));
+    let cell = |k: &ev::KResult, s: &SetResult| {
+        let pct = if s.facts == 0 {
+            0
+        } else {
+            (100.0 * k.found as f64 / s.facts as f64).round() as usize
+        };
+        format!(
+            "{}/{}（{pct}%）／{} 行",
+            k.found,
+            s.facts,
+            per_item(k.read, s.items)
+        )
+    };
+    for (si, s) in a.iter().enumerate() {
+        let sb = b.as_ref().map(|b| &b[si]);
+        let _ = writeln!(out, "## {}（{} 問・正解 {} 件）", s.name, s.items, s.facts);
+        let mut head = "| 設定 |".to_string();
+        let mut rule = "|---|".to_string();
+        for k in &s.ks {
+            head.push_str(&format!(" 上位 {} で拾えた／読む行 |", k.k));
+            rule.push_str("---|");
+        }
+        if s.topic.searches > 0 {
+            head.push_str(&format!(
+                " 主題のページの 1 位／上位 2 件（{} 回の検索） |",
+                s.topic.searches
+            ));
+            rule.push_str("---|");
+        }
+        let _ = writeln!(out, "{head}");
+        let _ = writeln!(out, "{rule}");
+        for (name, r) in std::iter::once((name_a, s)).chain(name_b.zip(sb)) {
+            let mut row = format!("| {name} |");
+            for k in &r.ks {
+                row.push_str(&format!(" {} |", cell(k, r)));
+            }
+            if r.topic.searches > 0 {
+                row.push_str(&format!(" {}／{} |", r.topic.top1, r.topic.top2));
+            }
+            let _ = writeln!(out, "{row}");
+        }
+        if o.detail {
+            for (name, r) in std::iter::once((name_a, s)).chain(name_b.zip(sb)) {
+                let tag = if name_b.is_some() {
+                    format!("（{name}）")
+                } else {
+                    String::new()
+                };
+                for k in &r.ks {
+                    let _ = writeln!(
+                        out,
+                        "- 上位 {} で取りこぼし{tag}: {}",
+                        k.k,
+                        if k.misses.is_empty() {
+                            "なし".to_string()
+                        } else {
+                            k.misses.join("、")
+                        }
+                    );
+                }
+                if r.topic.searches > 0 {
+                    let _ = writeln!(
+                        out,
+                        "- 主題のページが上位 2 件に入らなかった{tag}: {}",
+                        if r.topic.misses.is_empty() {
+                            "なし".to_string()
+                        } else {
+                            r.topic.misses.join("、")
+                        }
+                    );
+                }
+            }
+        }
+    }
+    Ok(0)
 }
 
 fn stale(o: &StaleOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8> {

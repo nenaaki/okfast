@@ -26,7 +26,7 @@ fn bundle_dir(name: &str) -> PathBuf {
         ("a/date.md", page("日付だけ", "stale_after: 2027-01-01\n")),
         (
             "a/far.md",
-            page("先", "stale_after: \"2028-01-01T00:00:00Z\"\n"),
+            page("先", "stale_after: \"2999-01-01T00:00:00Z\"\n"),
         ),
         ("a/bad.md", page("書式の誤り", "stale_after: 2026/09/23\n")),
         (

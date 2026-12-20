@@ -10,6 +10,7 @@
 //! - [`stale`] — `stale_after`（OKF 0.3 §5.5）を過ぎたページ
 //! - [`drift`] — 最新の結論に追いついていない記述の候補（本文からの推測）
 //! - [`timeline`] — search が返した範囲の、日付つきの行の時系列の一覧
+//! - [`eval`] — 正解のファイルで、検索だけの評価（上位 k 件に正解の行が入るか）を流す
 //! - [`daemon`] — すべてをメモリに持ち、ファイルの変更を監視して答える常駐プロセス
 //! - [`mcp`] — AI のクライアントからツールとして呼ばれる MCP サーバー
 
@@ -23,6 +24,7 @@ pub mod daemon;
 pub mod dates;
 pub mod drift;
 pub mod error;
+pub mod eval;
 pub mod frontmatter;
 pub mod init;
 pub mod markdown;

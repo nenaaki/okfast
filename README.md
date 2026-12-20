@@ -106,6 +106,7 @@ okfast -b <root> search "Widget Pro" 価格              # 読む範囲（見出
 okfast -b <root> stale                                # stale_after を過ぎたページ（下の「期限の切れたページ」）
 okfast -b <root> drift                                # 変更の印を付け忘れた、古いままの記述の候補（下の「古いままの記述の候補」）
 okfast -b <root> aliases "Widget Pro" [--json]        # 何に言い換えられるかだけを表示する
+okfast -b <root> eval gold.json [--compare new.toml]  # 正解のファイルで検索だけの評価を流す（下の「検索の評価」）
 okfast -b <root> config init > okfast.toml           # バンドルを走査して設定の下書きを作る
 okfast -b <root> config check                        # 設定をバンドルに当てて確かめる（警告なしで終了コード 0）
 okfast config reference                              # 設定の書式の説明
@@ -297,9 +298,31 @@ decisions.md:10｜| 3/5 | 【結論・3/20に変更】Widget Pro の色は青（
 - `candidates` は `--max` 件まで（合計は `total_candidates`）。`superseded` は理由の印の行（`date` は行の日付、`changed` は変更先の日付）、`latest` は最新の行（たどれなければ `null`）
 - `problems` は連鎖の不備。`problem` は `no_link`・`not_found`・`broken_link`・`cycle`・`max`、`chain` はたどった変更先（行が決まらなければ `line` が `null`、リンク切れなら `rel` はリンク先のパス）。`chain` に行のある段があれば、途中で切れたもの
 
+### 検索の評価（`okfast eval`）
+
+正解のファイル（問いの検索語と、正解が書かれたページ・行の正規表現）の問いを `search` と同じ条件で流し、上位 k 件の範囲に正解の行が入った数・読む行の数・主題のページの 1 位と上位 2 件が正解のページだった回数を数えます。モデルを動かさないので費用はかからず、数秒で終わります。ページの分け方や `okfast.toml` を変えるたびに流して、検索が良くなったかを確かめます。
+
+```sh
+okfast -b <root> eval gold.json                      # 上位 5・10・20 件で数える
+okfast -b <root> eval gold.json --k 10 --detail      # 拾えなかった事実の id も出す
+okfast -b <root> eval gold.json --compare new.toml   # 今の設定と new.toml を同じ正解で並べる
+```
+
+```text
+## queries（27 問・正解 79 件）
+| 設定 | 上位 10 で拾えた／読む行 | 主題のページの 1 位／上位 2 件（27 回の検索） |
+|---|---|---|
+| 今の設定 | 68/79（86%）／225 行 | 8／10 |
+| new.toml | 70/79（89%）／228 行 | 15／20 |
+```
+
+正解のファイルの書式・数え方・JSON の形は [docs/eval.md](docs/eval.md) にあります。
+
+- 時間: 約 860 ページのバンドルで、27 問 × 3 組 × 上位 3 通り（約 330 回の検索）が約 0.9 秒です（常駐プロセスのあり・なしでほぼ同じ。検索を並列に流す）
+
 ### 常駐プロセス
 
-`grep`・`search`・`aliases`・`stale`・`drift` は、まず常駐プロセスに問い合わせます。常駐プロセスは、バンドルのページ・正規化済みの本文・同義語の辞書をすべてメモリに持ち、ファイルの変更を OS の通知で監視しています。いなければその回は自分で実行し、常駐プロセスを裏で起動します（次の回から速くなります）。
+`grep`・`search`・`aliases`・`stale`・`drift`・`eval` は、まず常駐プロセスに問い合わせます。常駐プロセスは、バンドルのページ・正規化済みの本文・同義語の辞書をすべてメモリに持ち、ファイルの変更を OS の通知で監視しています。いなければその回は自分で実行し、常駐プロセスを裏で起動します（次の回から速くなります）。
 
 - 変更は、問い合わせに答える前にすべて反映します。ページの追加・変更・削除、ディレクトリの追加・名前の変更、`okfast.toml` の変更を、書いた直後の問い合わせから反映します
 - 本文の合計が上限（既定 256 MiB、`OKFAST_DAEMON_MAX_MB`）を超えるバンドルは扱わず、自分で実行します
@@ -421,13 +444,15 @@ src/ranges.rs       読む範囲を返す検索（節にまとめ、BM25 で順�
 src/timeline.rs     search が返した範囲の、日付つきの行の時系列の一覧（種類・変更の印は設定のパターン。印の行のリンクをたどって最新の行を探す）
 src/stale.rs        stale_after（OKF 0.3 §5.5）を過ぎたページ（okfast stale）
 src/drift.rs        最新の結論に追いついていない記述の候補（okfast drift。同じ出典・中身が似ている・印がない行）
-src/command.rs      grep・search・aliases・stale・drift の実行と出力（CLI と常駐プロセスで共有）
+src/eval.rs         検索だけの評価（okfast eval。正解のファイルの問いを search と同じ条件で流して数える）
+src/command.rs      grep・search・aliases・stale・drift・eval の実行と出力（CLI と常駐プロセスで共有）
 src/mcp.rs          MCP サーバー（標準入出力の JSON-RPC。ツールは grep・search・aliases・stale・drift）
 src/daemon/         常駐プロセス（mod.rs: 起動と問い合わせ、state.rs: メモリ上の状態と監視、ipc.rs: 接続口、protocol.rs: 形式）
 src/main.rs         CLI
 examples/           設定例・段階ごとの時間計測（timing.rs）
 benches/            criterion ベンチマーク
 docs/config.md      okfast.toml の書式（バイナリに埋め込み、okfast config reference で表示）
+docs/eval.md        okfast eval の正解のファイルの書式と数え方
 docs/spec/          OKF 0.3 仕様メモ・参照資料
 skills/             Claude Code 用のスキル（okfast-search: 検索、okfast-config: 設定）
 tests/              結合テスト（fixtures/bundle が試験用バンドル、fixtures/drift が drift と stale の試験用バンドル）
