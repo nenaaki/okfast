@@ -93,6 +93,9 @@ pub struct Options {
     pub skip_link_targets: bool,
     /// 当たった行の中の語ごとの出現回数を数える（[`FileHits::tf`]）。
     pub count_terms: bool,
+    /// 検索したすべてのページ（当たりのないページも）について、`topic_keys` の値に当たった語を調べる
+    /// （[`SearchResult::topic_masks`]。主題の度合いの語の重さをページの数で測るため）。
+    pub topic_masks: bool,
 }
 
 /// 当たった行。
@@ -152,6 +155,9 @@ pub struct SearchResult<'a> {
     pub searched: usize,
     /// 除外したページ数。
     pub excluded: usize,
+    /// [`Options::topic_masks`] のとき、検索したページのうち `topic_keys` の値に語が当たったもの
+    /// （相対パス, 当たった語。辞書の boost で指されたページはその語を含む）。
+    pub topic_masks: Vec<(&'a str, u64)>,
 }
 
 impl SearchResult<'_> {
@@ -485,16 +491,7 @@ pub fn search<'a>(
             }
         }
         let title_terms = m.text_mask(&page.title());
-        let topic_terms = opt.topic_keys.iter().fold(0, |acc, k| {
-            if k == "title" {
-                acc | title_terms
-            } else {
-                page.frontmatter()
-                    .strings(k)
-                    .iter()
-                    .fold(acc, |a, v| a | m.text_mask(v))
-            }
-        });
+        let topic_terms = topic_terms(m, page, title_terms, &opt.topic_keys);
         Some(FileHits {
             rel: page.rel.as_str(),
             page,
@@ -545,6 +542,31 @@ pub fn search<'a>(
             .collect()
     };
 
+    // 当たりのないページも含めて、topic_keys の値に当たった語（辞書の boost で指されたページは、その語に当たる）
+    let topic_masks = if opt.topic_masks {
+        targets
+            .par_iter()
+            .zip(&masks)
+            .filter_map(|(p, mask)| {
+                let m = &matchers[mask];
+                let title = if opt.topic_keys.iter().any(|k| k == "title") {
+                    m.text_mask(&p.title())
+                } else {
+                    0
+                };
+                let mut t = topic_terms(m, p, title, &opt.topic_keys);
+                for (i, term) in q.terms.iter().enumerate() {
+                    if term.expansion.boost.iter().any(|b| *b == p.rel) {
+                        t |= 1 << i;
+                    }
+                }
+                (t != 0).then_some((p.rel.as_str(), t))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     files.sort_by(|a, b| {
         let ka = boost.iter().position(|x| *x == a.rel).unwrap_or(usize::MAX);
         let kb = boost.iter().position(|x| *x == b.rel).unwrap_or(usize::MAX);
@@ -556,5 +578,20 @@ pub fn search<'a>(
         files,
         searched: targets.len(),
         excluded,
+        topic_masks,
+    })
+}
+
+/// `topic_keys` の値に当たった語（`title` は `title_terms` を使う）。
+fn topic_terms(m: &Matcher, page: &Page, title_terms: u64, keys: &[String]) -> u64 {
+    keys.iter().fold(0, |acc, k| {
+        if k == "title" {
+            acc | title_terms
+        } else {
+            page.frontmatter()
+                .strings(k)
+                .iter()
+                .fold(acc, |a, v| a | m.text_mask(v))
+        }
     })
 }

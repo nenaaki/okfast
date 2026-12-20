@@ -239,6 +239,7 @@ fn reference_documents_every_key() {
         "`exclude`",
         "`show_keys`",
         "`topic_keys`",
+        "`topic_idf`",
         "`score`",
         "`skip_footnotes`",
         "`tf`",

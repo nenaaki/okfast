@@ -20,6 +20,7 @@ okfast は OKF バンドルを、同義語で言い換えながら検索する�
 4. 代表的な語で言い換えを確かめる: `okfast -b <root> aliases <語>`（出所のページと行が出る）
 5. `okfast search`（読む範囲を返す検索）を使うなら、`[search.recent]`・`[search.must_read]`・`[search.timeline]`・`[search] show_keys`・`[search] topic_keys` も書く
    - 主題のページを決めるキー（`topic_keys`）は、init が根拠（そのキーを持つページの数）つきで提案したものを使う。既定は `title` だけ
+   - 説明・タグに観点の語（「経緯」「未決」など）を多く書くバンドルでは `[search] topic_idf = "pages"` を勧める（主題の度合いの語の重さを、`topic_keys` の値に語が入るページの数で測る）
    - 行の日付の取り方（`date_sources`）は、init が「根拠」つきで提案したものだけを使う。日付の書かれていない取り出し元を足さない。frontmatter のキーはページの全行に効くので、更新日のように記録の日付でないキーなら外す
    - 必ず読む節の見出しの語（`must_read.headings`）や決まったページ（`must_read.pages`）は、バンドルの書き方を推測せず、利用者に確かめてから書く。決まったページが 1 行 1 件の表なら `window = 0`（当たった行だけ）にする
    - 表の日付（`table_row`）は、セルが日付で始まるときだけ使われる。文の中に日付を書いた列は日付の列にしない

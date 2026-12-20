@@ -594,6 +594,11 @@ fn write_search_ranges(o: &mut String, bundle: &Bundle) {
             described.0, described.1
         );
         let _ = writeln!(o, "topic_keys = {}", toml_list(&keys));
+        let _ = writeln!(
+            o,
+            "# 説明・タグに観点の語（経緯・未決など）が多いなら、語の重さをページの数で測る"
+        );
+        let _ = writeln!(o, "# topic_idf = \"pages\"   # 既定は \"lines\"");
     } else {
         let _ = writeln!(o, "# topic_keys = [\"title\"]   # 既定");
     }
