@@ -158,7 +158,7 @@ impl Dictionary {
                 .frontmatter()
                 .strings(&t.key)
                 .iter()
-                .any(|v| t.allow.contains(v)),
+                .any(|v| t.allow.iter().any(|a| a == v)),
         };
 
         for src in &cfg.table {
@@ -222,6 +222,7 @@ impl Dictionary {
                 .keys
                 .iter()
                 .flat_map(|k| page.frontmatter().strings(k))
+                .map(std::borrow::Cow::into_owned)
                 .collect();
             if names.is_empty() {
                 continue;
@@ -232,7 +233,7 @@ impl Dictionary {
             }
             r.with_keys.push(page.rel.clone());
             if src.include_title {
-                names.insert(0, page.title());
+                names.insert(0, page.title().into_owned());
             }
             dedup(&mut names);
             self.source_pages.push(page.rel.clone());

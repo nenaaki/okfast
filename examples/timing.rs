@@ -39,7 +39,7 @@ fn main() {
     let words: Vec<String> = args[2..].to_vec();
     let q = Query::parse(&words, Some(&dict)).unwrap();
     let opt = Options {
-        exclude: cfg.search.exclude.clone(),
+        exclude: &cfg.search.exclude,
         include_all: false,
         short_max: cfg.aliases.matching.short_max,
         ..Default::default()

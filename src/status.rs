@@ -4,6 +4,8 @@
 //! - `superseded_by` は `status: deprecated` のときだけ意味を持つパスの欄（§6.2）。置き換え先がまた
 //!   `deprecated` なら、その `superseded_by` をたどる
 
+use std::borrow::Cow;
+
 use crate::bundle::{Bundle, Page};
 use crate::markdown::{PathTarget, resolve_path};
 use crate::timeline::ChainEnd;
@@ -15,7 +17,7 @@ pub const SUPERSEDED_BY: &str = "superseded_by";
 
 /// ページの状態。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Status {
+pub enum Status<'a> {
     /// `stable`（`status` がないときも）。
     Stable,
     /// `draft`。
@@ -23,12 +25,12 @@ pub enum Status {
     /// `deprecated`。
     Deprecated,
     /// 一覧にない値（そのまま）。`stable` ではない。
-    Other(String),
+    Other(Cow<'a, str>),
 }
 
-impl Status {
+impl<'a> Status<'a> {
     /// ページの状態を読む。
-    pub fn of(page: &Page) -> Status {
+    pub fn of(page: &'a Page) -> Status<'a> {
         match page.frontmatter().string(STATUS) {
             None => Status::Stable,
             Some(v) => match v.trim() {
@@ -103,7 +105,7 @@ pub fn replacement<'a>(bundle: &'a Bundle, page: &Page, max: usize) -> Option<Re
     page.frontmatter().string(SUPERSEDED_BY)?;
     let mut chain: Vec<Target<'a>> = Vec::new();
     let mut seen: Vec<&str> = vec![page.rel.as_str()];
-    let mut cur_rel = page.rel.clone();
+    let mut cur_rel = page.rel.as_str();
     let mut cur_value = page.frontmatter().string(SUPERSEDED_BY);
     loop {
         let Some(v) = cur_value else {
@@ -119,10 +121,10 @@ pub fn replacement<'a>(bundle: &'a Bundle, page: &Page, max: usize) -> Option<Re
                 end: ChainEnd::Max,
             });
         }
-        let next = match resolve_path(&cur_rel, &v) {
+        let next = match resolve_path(cur_rel, &v) {
             Some(PathTarget::Bundle(t)) => bundle.page(&t).ok_or(t),
             Some(PathTarget::External(s)) => Err(s),
-            None => Err(v.clone()),
+            None => Err(v.into_owned()),
         };
         let next = match next {
             Ok(p) => p,
@@ -148,7 +150,7 @@ pub fn replacement<'a>(bundle: &'a Bundle, page: &Page, max: usize) -> Option<Re
                 end: ChainEnd::Latest,
             });
         }
-        cur_rel = next.rel.clone();
+        cur_rel = next.rel.as_str();
         cur_value = next.frontmatter().string(SUPERSEDED_BY);
     }
 }

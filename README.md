@@ -30,6 +30,7 @@ okfast の版を上げると、互換のない変更が入ることがありま�
 | drift の JSON | — | `kinds`・`conclusions`・`undated`・`deps`・`missing` を足した（調べなかった種類は `null`） | なし |
 | 常駐プロセス | — | やりとりの形式を変えた（drift の種類） | 古い版の常駐プロセスとは別になる（自動で起動し直す） |
 | ライブラリの API | — | `ranges::Range` に `open_issue`・`also` を足した。`command::DriftOptions` に `kinds` を足した | 構造体を直接作っているなら足す |
+| ライブラリの API（借用） | 値を複製して返した・受け取った | `Frontmatter::string`・`strings`・`okf_type` と `Page::title` は `Cow<str>`（文字列の値は借りる）。`search::Options`・`ranges::RangeOptions`・`drift::Options`・`stale::Options`・`eval::Options` の一覧（`paths`・`exclude`・`topic_keys`・`ks`）は `&[…]`。`Query::boost` は `Vec<&str>`。`status::Status` は借用の寿命を持つ | 持ち続けるなら `into_owned()`・`to_vec()`。構造体を作るところは `&` を付ける |
 
 ### 0.7.0: OKF 0.3 に対応し、OKF 0.2 との互換をなくした
 

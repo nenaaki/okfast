@@ -304,7 +304,7 @@ fn grep(terms: &[String], o: &GrepOptions, cx: &Context<'_>, out: &mut impl Writ
     let dict = cx.dict;
     let q = Query::parse(terms, (!o.no_aliases).then_some(dict))?;
     let opt = Options {
-        exclude: cx.config.search.exclude.clone(),
+        exclude: &cx.config.search.exclude,
         include_all: o.all,
         short_max: cx.config.aliases.matching.short_max,
         ..Default::default()
@@ -515,7 +515,7 @@ fn print_json(
     struct JPage<'a> {
         rank: usize,
         path: &'a str,
-        title: String,
+        title: std::borrow::Cow<'a, str>,
         lines: usize,
         terms: u32,
         title_hit: bool,
@@ -588,7 +588,7 @@ fn print_json(
         total_pages: r.files.len(),
         searched: r.searched,
         excluded: r.excluded,
-        exclude: if r.excluded > 0 { &opt.exclude } else { &[] },
+        exclude: if r.excluded > 0 { opt.exclude } else { &[] },
         pages,
     };
     let _ = serde_json::to_writer(&mut *out, &v);
@@ -817,7 +817,7 @@ fn search_ranges(
         recent: o.recent.unwrap_or(cfg.recent.count),
         since,
         sort_date: o.sort_date,
-        paths: o.paths.clone(),
+        paths: &o.paths,
     };
     let fam = Families::new(cx.bundle, &cx.config.families);
     let r = ranges::search_ranges(cx.bundle, dict, &q, cfg, &fam, &opt)?;
@@ -1396,13 +1396,13 @@ fn print_ranges_json(
         rel: &'a str,
         from: usize,
         to: usize,
-        title: String,
+        title: std::borrow::Cow<'a, str>,
         heading: Option<&'a str>,
         headings: Vec<&'a str>,
         section: [usize; 2],
         partial: bool,
         date: Option<String>,
-        meta: BTreeMap<&'a str, String>,
+        meta: BTreeMap<&'a str, std::borrow::Cow<'a, str>>,
         score: f64,
         terms: u32,
         boosted: bool,
@@ -1650,11 +1650,11 @@ fn eval(o: &EvalOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8> {
         return Err(crate::Error::Query("--k に 0 は使えない".into()));
     }
     let opt = ev::Options {
-        ks,
+        ks: &ks,
         per_page: o.per_page,
         recent: o.recent,
         include_all: o.all,
-        paths: o.paths.clone(),
+        paths: &o.paths,
         no_aliases: o.no_aliases,
     };
     let a = ev::evaluate(cx.bundle, cx.dict, cx.config, &gold, &opt)?;
@@ -1744,7 +1744,7 @@ fn eval(o: &EvalOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8> {
             items: gold.items.len(),
             facts,
             warnings: &gold.warnings,
-            ks: &opt.ks,
+            ks: opt.ks,
             sets: sets(&a),
             compare: o
                 .compare
@@ -1876,7 +1876,7 @@ fn stale(o: &StaleOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8>
         &Options {
             at,
             within_secs,
-            paths: o.paths.clone(),
+            paths: &o.paths,
             include_all: o.all,
         },
     )?;
@@ -1901,7 +1901,7 @@ fn stale(o: &StaleOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8>
         struct JEntry<'a> {
             rel: &'a str,
             line: usize,
-            title: String,
+            title: std::borrow::Cow<'a, str>,
             stale_after: &'a str,
             days: Option<i64>,
         }
@@ -2041,7 +2041,7 @@ fn drift(o: &DriftOptions, cx: &Context<'_>, out: &mut impl Write) -> Result<u8>
             cfg,
             &Options {
                 include_all: o.all,
-                paths: o.paths.clone(),
+                paths: &o.paths,
                 min_score,
             },
         )?
@@ -2372,7 +2372,7 @@ fn print_drift_json(
         kind: &'static str,
         from: &'a str,
         to: &'a str,
-        via: &'a str,
+        via: crate::freshness::Via<'a>,
         days: f64,
         from_at: String,
         to_at: String,
@@ -2381,7 +2381,7 @@ fn print_drift_json(
     struct JMissing<'a> {
         rel: &'a str,
         target: &'a str,
-        via: &'a str,
+        via: crate::freshness::Via<'a>,
     }
     #[derive(Serialize)]
     struct Out<'a> {
@@ -2475,7 +2475,7 @@ fn print_drift_json(
                     kind: "deps",
                     from: s.from,
                     to: s.to,
-                    via: &s.via,
+                    via: s.via,
                     days: s.days,
                     from_at: s.from_at.to_utc_string(),
                     to_at: s.to_at.to_utc_string(),
@@ -2488,7 +2488,7 @@ fn print_drift_json(
                 .map(|m| JMissing {
                     rel: m.rel,
                     target: &m.target,
-                    via: &m.via,
+                    via: m.via,
                 })
                 .collect()
         }),

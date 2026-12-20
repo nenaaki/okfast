@@ -222,9 +222,9 @@ fn matching_pages<'a>(bundle: &'a Bundle, p: &str) -> Result<Vec<&'a Page>> {
 
 /// 評価の指定（search と同じ名前のもの）。
 #[derive(Debug, Clone, Default)]
-pub struct Options {
+pub struct Options<'o> {
     /// 数える上位の件数（search の `--top`）。
-    pub ks: Vec<usize>,
+    pub ks: &'o [usize],
     /// search の `--per-page`（`None` は search の既定）。
     pub per_page: Option<usize>,
     /// search の `--recent`（`None` は設定の `[search.recent] count`）。
@@ -232,7 +232,7 @@ pub struct Options {
     /// search の `--all`。
     pub include_all: bool,
     /// search の `--path`。
-    pub paths: Vec<String>,
+    pub paths: &'o [String],
     /// search の `--no-aliases`。
     pub no_aliases: bool,
 }
@@ -284,7 +284,7 @@ pub fn evaluate(
     dict: &Dictionary,
     config: &Config,
     gold: &Gold,
-    opt: &Options,
+    opt: &Options<'_>,
 ) -> Result<Vec<SetResult>> {
     let cfg = &config.search;
     let fam = Families::new(bundle, &config.families);
@@ -298,7 +298,7 @@ pub fn evaluate(
         recent: opt.recent.unwrap_or(cfg.recent.count),
         since: None,
         sort_date: false,
-        paths: opt.paths.clone(),
+        paths: opt.paths,
     };
     let qdict = (!opt.no_aliases).then_some(dict);
     let mut out = Vec::new();

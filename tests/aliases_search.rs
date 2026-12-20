@@ -25,7 +25,7 @@ fn run(words: &[&str], aliases: bool, all: bool) -> (Query, SearchResult<'static
     let words: Vec<String> = words.iter().map(|s| s.to_string()).collect();
     let q = Query::parse(&words, aliases.then_some(&dict)).unwrap();
     let opt = Options {
-        exclude: cfg.search.exclude.clone(),
+        exclude: &cfg.search.exclude,
         include_all: all,
         short_max: cfg.aliases.matching.short_max,
         ..Default::default()

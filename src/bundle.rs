@@ -6,6 +6,7 @@ use crate::frontmatter::{self, Frontmatter};
 use crate::sections::Outline;
 use crate::textindex::TextIndex;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -116,10 +117,10 @@ impl Page {
     }
 
     /// 題名（frontmatter の `title`、なければファイル名）。
-    pub fn title(&self) -> String {
+    pub fn title(&self) -> Cow<'_, str> {
         self.frontmatter().string("title").unwrap_or_else(|| {
             let name = self.rel.rsplit('/').next().unwrap_or(&self.rel);
-            name.strip_suffix(".md").unwrap_or(name).to_string()
+            Cow::Borrowed(name.strip_suffix(".md").unwrap_or(name))
         })
     }
 
@@ -412,10 +413,10 @@ pub fn read_meta(root: &Path) -> Result<BundleMeta> {
     };
     Ok(match Frontmatter::parse(yaml) {
         Ok(fm) => BundleMeta {
-            okf_version: fm.string("okf_version"),
-            title: fm.string("title"),
-            description: fm.string("description"),
-            license: fm.string("license"),
+            okf_version: fm.string("okf_version").map(Cow::into_owned),
+            title: fm.string("title").map(Cow::into_owned),
+            description: fm.string("description").map(Cow::into_owned),
+            license: fm.string("license").map(Cow::into_owned),
             error: None,
         },
         Err(e) => BundleMeta {

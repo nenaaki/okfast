@@ -61,12 +61,12 @@ impl Query {
     }
 
     /// 主題のページ（言い換えで分かったもの）。
-    pub fn boost(&self) -> Vec<String> {
-        let mut v: Vec<String> = Vec::new();
+    pub fn boost(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = Vec::new();
         for t in &self.terms {
             for b in &t.expansion.boost {
-                if !v.contains(b) {
-                    v.push(b.clone());
+                if !v.contains(&b.as_str()) {
+                    v.push(b);
                 }
             }
         }
@@ -76,17 +76,17 @@ impl Query {
 
 /// 検索の指定。
 #[derive(Debug, Clone, Default)]
-pub struct Options {
+pub struct Options<'o> {
     /// 既定で除くページ（glob）。
-    pub exclude: Vec<String>,
+    pub exclude: &'o [String],
     /// 除外を無視してすべてのページを検索する。
     pub include_all: bool,
     /// 短い略語の最大文字数。
     pub short_max: usize,
     /// 空でなければ、この glob に当たるページだけを検索する（`exclude` に当たるページも含める）。
-    pub paths: Vec<String>,
+    pub paths: &'o [String],
     /// 主題のページかを決める frontmatter のキー（[`FileHits::topic_terms`]）。空なら調べない。
-    pub topic_keys: Vec<String>,
+    pub topic_keys: &'o [String],
     /// 脚注の定義の行（`[^id]: …`）を当たりにしない。
     pub skip_footnotes: bool,
     /// リンクの行き先（`](…)` の中）だけに当たった語を数えない。
@@ -338,7 +338,7 @@ impl Matcher {
     /// 当たった行の語を、本文として数えるものに絞る（脚注の定義の行・リンクの行き先を除く）。
     /// 残らなければ `None`。
     #[inline]
-    fn body_terms(&self, text: &str, terms: u64, opt: &Options) -> Option<u64> {
+    fn body_terms(&self, text: &str, terms: u64, opt: &Options<'_>) -> Option<u64> {
         if opt.skip_footnotes && crate::markdown::footnote_def(text).is_some() {
             return None;
         }
@@ -403,13 +403,13 @@ pub fn search<'a>(
     bundle: &'a Bundle,
     dict: &Dictionary,
     q: &Query,
-    opt: &Options,
+    opt: &Options<'_>,
 ) -> Result<SearchResult<'a>> {
     if q.terms.len() > 64 {
         return Err(Error::Query("検索語は 64 個まで".into()));
     }
-    let exclude = compile_globset(&opt.exclude)?;
-    let paths = compile_globset(&opt.paths)?;
+    let exclude = compile_globset(opt.exclude)?;
+    let paths = compile_globset(opt.paths)?;
     let targets: Vec<_> = bundle
         .pages
         .iter()
@@ -491,11 +491,11 @@ pub fn search<'a>(
             }
         }
         let title_terms = m.text_mask(&page.title());
-        let topic_terms = topic_terms(m, page, title_terms, &opt.topic_keys);
+        let topic_terms = topic_terms(m, page, title_terms, opt.topic_keys);
         Some(FileHits {
             rel: page.rel.as_str(),
             page,
-            boosted: boost.contains(&page.rel),
+            boosted: boost.contains(&page.rel.as_str()),
             terms: hits.iter().fold(title_terms, |a, h| a | h.terms),
             title_terms,
             topic_terms,
@@ -554,7 +554,7 @@ pub fn search<'a>(
                 } else {
                     0
                 };
-                let mut t = topic_terms(m, p, title, &opt.topic_keys);
+                let mut t = topic_terms(m, p, title, opt.topic_keys);
                 for (i, term) in q.terms.iter().enumerate() {
                     if term.expansion.boost.iter().any(|b| *b == p.rel) {
                         t |= 1 << i;
