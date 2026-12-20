@@ -58,7 +58,12 @@ fn main() {
         search_ranges(&bundle, &dict, &q, &cfg.search, &fam, &ropt).unwrap()
     });
     let (timeline_t, tl) = best(5, || {
-        okfast::timeline::timeline(&rr, &bundle, &cfg.search, cfg.search.timeline.max)
+        okfast::timeline::timeline(
+            &rr,
+            &bundle,
+            &cfg.search,
+            &okfast::timeline::View::new(&cfg.search.timeline),
+        )
     });
     let marked = tl.iter().filter(|e| e.superseded.is_some()).count();
     let (drift_first_t, _) = best(1, || {

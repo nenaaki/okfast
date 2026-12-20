@@ -6,11 +6,12 @@
 use crate::command::{
     Command, DriftOptions, EvalOptions, GrepOptions, SearchOptions, StaleOptions,
 };
+use crate::config::{ChainFrom, Limit, Order};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// 形式の版。変えたら上げる。
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 const MAGIC_REQ: &[u8; 4] = b"OKFQ";
 const MAGIC_RES: &[u8; 4] = b"OKFR";
 /// 1 フレームの上限（壊れた入力で大きなメモリを取らないため）。
@@ -118,6 +119,14 @@ impl<'a> Dec<'a> {
     fn u32(&mut self) -> io::Result<u32> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    /// 行数の上限（0: なし、1: 数、2: all）。
+    fn limit(&mut self) -> io::Result<Option<Limit>> {
+        Ok(match self.u8()? {
+            0 => None,
+            1 => Some(Limit::Rows(self.u32()? as usize)),
+            _ => Some(Limit::All),
+        })
     }
     fn bytes(&mut self) -> io::Result<Vec<u8>> {
         let n = self.u32()? as usize;
@@ -252,6 +261,26 @@ impl Request {
                                 e.u32(u32::try_from(n).unwrap_or(u32::MAX));
                             }
                         }
+                        for l in [opts.timeline_chain, opts.timeline_depth] {
+                            match l {
+                                None => e.u8(0),
+                                Some(Limit::Rows(n)) => {
+                                    e.u8(1);
+                                    e.u32(u32::try_from(n).unwrap_or(u32::MAX));
+                                }
+                                Some(Limit::All) => e.u8(2),
+                            }
+                        }
+                        e.u8(match opts.timeline_from {
+                            None => 0,
+                            Some(ChainFrom::Latest) => 1,
+                            Some(ChainFrom::Earliest) => 2,
+                        });
+                        e.u8(match opts.timeline_order {
+                            None => 0,
+                            Some(Order::Desc) => 1,
+                            Some(Order::Asc) => 2,
+                        });
                     }
                     Command::Eval { opts } => {
                         e.u8(5);
@@ -383,6 +412,18 @@ impl Request {
                             timeline: match d.u8()? {
                                 0 => None,
                                 _ => Some(d.u32()? as usize),
+                            },
+                            timeline_chain: d.limit()?,
+                            timeline_depth: d.limit()?,
+                            timeline_from: match d.u8()? {
+                                0 => None,
+                                1 => Some(ChainFrom::Latest),
+                                _ => Some(ChainFrom::Earliest),
+                            },
+                            timeline_order: match d.u8()? {
+                                0 => None,
+                                1 => Some(Order::Desc),
+                                _ => Some(Order::Asc),
                             },
                         },
                     },
@@ -561,6 +602,10 @@ mod tests {
                             body: 5,
                             body_lines: 120,
                             timeline: Some(0),
+                            timeline_chain: Some(Limit::All),
+                            timeline_depth: Some(Limit::Rows(1)),
+                            timeline_from: Some(ChainFrom::Earliest),
+                            timeline_order: Some(Order::Asc),
                             ..SearchOptions::default()
                         },
                     }),

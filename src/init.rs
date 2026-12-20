@@ -816,6 +816,22 @@ fn write_search_ranges(o: &mut String, bundle: &Bundle) {
         o,
         "# back       = true  # 一覧の行を変更先とする印の行（前の行）をバンドル全体から探して添える"
     );
+    let _ = writeln!(
+        o,
+        "# chain_rows  = 10        # 一覧を切るとき、変更のつながりに先に使う行数（\"all\" も可。0 は日付の順だけ）"
+    );
+    let _ = writeln!(
+        o,
+        "# chain_depth = \"all\"     # つながり 1 つから出す行数（1 なら最新の結論だけ）"
+    );
+    let _ = writeln!(
+        o,
+        "# chain_from  = \"latest\"  # つながりの行を取る端（\"earliest\" で最初の結論から）"
+    );
+    let _ = writeln!(
+        o,
+        "# order       = \"desc\"    # 一覧の並び（\"asc\" で古い順）"
+    );
     let _ = writeln!(o);
     let _ = writeln!(
         o,

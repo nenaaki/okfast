@@ -120,6 +120,19 @@ enum Command {
         /// 返した範囲の日付つきの行の時系列の一覧に出す行の数（省略時は設定の [search.timeline] max。0 は出さない）。
         #[arg(long, value_name = "N")]
         timeline: Option<usize>,
+        /// 時系列の一覧で、変更のつながり（変更の印の行・その変更先の行・前の行）に先に使う行数の合計。数か all
+        /// （省略時は設定の [search.timeline] chain_rows。0 は日付の順だけで切る）。
+        #[arg(long, value_name = "N|all")]
+        timeline_chain: Option<okfast::config::Limit>,
+        /// 変更のつながり 1 つから出す行数。数か all（省略時は設定の chain_depth。1 なら最新の結論だけ）。
+        #[arg(long, value_name = "N|all")]
+        timeline_depth: Option<okfast::config::Limit>,
+        /// 変更のつながりの行を取る端: latest（最新の結論から）か earliest（最初の結論から）。
+        #[arg(long, value_name = "latest|earliest")]
+        timeline_from: Option<okfast::config::ChainFrom>,
+        /// 時系列の一覧の並び: desc（新しい順）か asc（古い順）。
+        #[arg(long, value_name = "desc|asc")]
+        timeline_order: Option<okfast::config::Order>,
     },
     /// 正解のファイルで、検索だけの評価を流す。各問いを search と同じ条件で流し、上位 k 件の範囲に正解の行が
     /// 入った数・読む行の数・主題のページの 1 位と上位 2 件が正解のページだった回数を数える（書式は docs/eval.md）。
@@ -429,6 +442,10 @@ fn run(cli: Cli) -> okfast::Result<ExitCode> {
             body,
             body_lines,
             timeline,
+            timeline_chain,
+            timeline_depth,
+            timeline_from,
+            timeline_order,
         } => command::Command::Search {
             terms: terms.clone(),
             opts: command::SearchOptions {
@@ -444,6 +461,10 @@ fn run(cli: Cli) -> okfast::Result<ExitCode> {
                 body: *body,
                 body_lines: *body_lines,
                 timeline: *timeline,
+                timeline_chain: *timeline_chain,
+                timeline_depth: *timeline_depth,
+                timeline_from: *timeline_from,
+                timeline_order: *timeline_order,
             },
         },
         Command::Grep {

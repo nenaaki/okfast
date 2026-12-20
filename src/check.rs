@@ -848,6 +848,29 @@ fn check_search_ranges(bundle: &Bundle, config: &Config, report: &mut Report) ->
                 tl.chain_max, tl.chain_max
             ));
         }
+        {
+            use crate::config::{ChainFrom, Limit, Order};
+            let def = crate::config::TimelineConfig::default();
+            if (tl.chain_rows, tl.chain_depth, tl.chain_from, tl.order)
+                != (def.chain_rows, def.chain_depth, def.chain_from, def.order)
+            {
+                let from = match tl.chain_from {
+                    ChainFrom::Latest => "最新の結論",
+                    ChainFrom::Earliest => "最初の結論",
+                };
+                let order = match tl.order {
+                    Order::Desc => "新しい順",
+                    Order::Asc => "古い順",
+                };
+                s.info(format!(
+                    "chain_rows = {}・chain_depth = {}・chain_from: {from} から・order: {order}",
+                    tl.chain_rows, tl.chain_depth
+                ));
+            }
+            if tl.chain_rows == Limit::Rows(0) {
+                s.info("chain_rows = 0: 変更のつながりを先に残さず、日付の新しい順だけで切る");
+            }
+        }
         match (tl.kinds_only, tl.hits_only) {
             (true, true) => {}
             (true, false) => s.info("hits_only = false: 語に当たっていない行も、種類があれば一覧に出す"),

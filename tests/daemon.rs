@@ -164,6 +164,18 @@ fn daemon_matches_local_and_sees_changes() {
         &["search", "存在しない語"],
         &["search", "--body", "2", "--body-lines", "6", "Widget Pro"],
         &[
+            "search",
+            "--timeline-chain",
+            "0",
+            "--timeline-depth",
+            "all",
+            "--timeline-from",
+            "latest",
+            "--timeline-order",
+            "desc",
+            "Widget Pro",
+        ],
+        &[
             "search", "--json", "--path", "**/*.md", "--path", "notes/**", "Widget",
         ],
     ] {

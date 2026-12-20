@@ -8,7 +8,10 @@
 //!   知らない
 //! - 既定（`hits_only`）では、検索語に当たった行と変更の印のある行だけを出す（節を丸ごと返した範囲で、
 //!   問いと関係ない日付つきの行が一覧を埋めないように）
-//! - 並びは日付の新しい順（同じ日付ならパス・行の順）
+//! - 一覧は `max` 行までに切る。切る前に変更のつながり（変更の印の行・その変更先の行・前の行）を組み立て、
+//!   つながり用の枠（`chain_rows`）から先に埋める（[`View`]。つながりの行は `hits_only` などに当たらなくても
+//!   残す）
+//! - 並びは `order`（既定は日付の新しい順。同じ日付ならパス・行の順）
 //!
 //! 変更の印のある行は、変更先をたどって最新の結論を探す（[`Superseded::chain`]）。
 //!
@@ -25,13 +28,13 @@
 //! - たどった先の行は範囲の外でもよい（その 1 行を指すだけで、範囲の外の本文は返さない）
 
 use crate::bundle::{self, Bundle, Page};
-use crate::config::{SearchConfig, TimelineConfig};
+use crate::config::{ChainFrom, Limit, Order, SearchConfig, TimelineConfig};
 use crate::dates::{self, Date, DateSource};
 use crate::markdown::{footnote_def, link_targets};
 use crate::ranges::RangeResult;
 use crate::sections::heading_of;
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// 変更の印のパターンで、変更先の日付を表す部分。
 pub const DATE_SLOT: &str = "{date}";
@@ -147,16 +150,45 @@ impl ChainEnd {
     }
 }
 
-/// 時系列の一覧（日付の新しい順。`max` 行まで）。日付の取り方が設定にないか、`max` が 0 なら空。
+/// 一覧の切り方と並び（`[search.timeline]` の `max`・`chain_rows`・`chain_depth`・`chain_from`・`order`。
+/// 検索ごとに変えられる）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct View {
+    /// 一覧全体の行数。
+    pub max: usize,
+    /// 変更のつながりに先に使う行数の合計。
+    pub chain_rows: Limit,
+    /// 変更のつながり 1 つから出す行数。
+    pub depth: Limit,
+    /// 変更のつながりの行を取る端。
+    pub from: ChainFrom,
+    /// 一覧の並び。
+    pub order: Order,
+}
+
+impl View {
+    /// 設定のままの切り方。
+    pub fn new(tl: &TimelineConfig) -> View {
+        View {
+            max: tl.max,
+            chain_rows: tl.chain_rows,
+            depth: tl.chain_depth,
+            from: tl.chain_from,
+            order: tl.order,
+        }
+    }
+}
+
+/// 時系列の一覧（`view` の切り方で `max` 行まで）。日付の取り方が設定にないか、`max` が 0 なら空。
 pub fn timeline<'a>(
     r: &RangeResult<'a>,
     bundle: &'a Bundle,
     cfg: &'a SearchConfig,
-    max: usize,
+    view: &View,
 ) -> Vec<Entry<'a>> {
     let tl = &cfg.timeline;
     let sources = cfg.recent.sources();
-    if sources.is_empty() || max == 0 || !tl.is_declared() {
+    if sources.is_empty() || view.max == 0 || !tl.is_declared() {
         return Vec::new();
     }
     let mut seen: HashSet<(&str, usize)> = HashSet::new();
@@ -203,50 +235,147 @@ pub fn timeline<'a>(
         })
         .collect();
     pool.sort_by(|a, b| a.rel.cmp(b.rel).then(a.line.cmp(&b.line)));
-    if tl.kinds_only {
-        all.retain(|e| e.kind.is_some() || e.superseded.is_some());
-    }
-    if tl.hits_only {
-        all.retain(|e| e.superseded.is_some() || hits.contains(&(e.rel, e.line)));
-    }
-    all.sort_by(|a, b| {
-        b.date
-            .cmp(&a.date)
-            .then(a.rel.cmp(b.rel))
-            .then(a.line.cmp(&b.line))
-    });
-    all.truncate(max);
-
-    if all.iter().any(|e| e.superseded.is_some()) {
-        let rs = Resolver {
-            bundle,
-            tl,
-            sources: &sources,
-            table_columns: &cfg.recent.table_columns,
-            pool: &pool,
+    let rs = Resolver {
+        bundle,
+        tl,
+        sources: &sources,
+        table_columns: &cfg.recent.table_columns,
+        pool: &pool,
+    };
+    // 切る前に、すべての印の行の変更先と、前の行を求める
+    for e in &mut all {
+        let Some(date) = e.superseded.as_ref().map(|s| s.date) else {
+            continue;
         };
-        for e in &mut all {
-            let Some(date) = e.superseded.as_ref().map(|s| s.date) else {
-                continue;
-            };
-            let (chain, end) = rs.chain(e.rel, e.line, e.text, e.kind, date);
-            if let Some(s) = e.superseded.as_mut() {
-                s.chain = chain;
-                s.end = end;
-            }
+        let (chain, end) = rs.chain(e.rel, e.line, e.text, e.kind, date);
+        if let Some(s) = e.superseded.as_mut() {
+            s.chain = chain;
+            s.end = end;
         }
     }
     if tl.back && !tl.superseded.is_empty() && !all.is_empty() {
-        let rs = Resolver {
-            bundle,
-            tl,
-            sources: &sources,
-            table_columns: &cfg.recent.table_columns,
-            pool: &pool,
-        };
         add_previous(&mut all, &rs, cfg);
     }
-    all
+    let keep = select(&all, &hits, tl, view);
+    let mut out: Vec<Entry<'a>> = all
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(e, k)| k.then_some(e))
+        .collect();
+    out.sort_by(|a, b| {
+        let d = match view.order {
+            Order::Desc => b.date.cmp(&a.date),
+            Order::Asc => a.date.cmp(&b.date),
+        };
+        d.then(a.rel.cmp(b.rel)).then(a.line.cmp(&b.line))
+    });
+    out
+}
+
+/// 一覧に残す行を選ぶ（[`timeline`] の切り方）。
+///
+/// 1. 変更の印の行・その直接の変更先の行・前の行をつなぎ、変更のつながりにする（つながりの行は
+///    `kinds_only`・`hits_only` に当たらなくても残す）
+/// 2. つながりごとに、`from` の端から `depth` 行を取る（残りの行は一覧に出さない）
+/// 3. つながり用の枠（`chain_rows`）を、いちばん新しい日付が新しいつながりから順に埋める
+/// 4. 残りの枠を、つながりでない行と枠に入らなかったつながりの行で、日付の新しい順に埋める
+fn select(
+    all: &[Entry<'_>],
+    hits: &HashSet<(&str, usize)>,
+    tl: &TimelineConfig,
+    view: &View,
+) -> Vec<bool> {
+    let n = all.len();
+    let index: HashMap<(&str, usize), usize> = all
+        .iter()
+        .enumerate()
+        .map(|(i, e)| ((e.rel, e.line), i))
+        .collect();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut linked = vec![false; n];
+    for (i, e) in all.iter().enumerate() {
+        let mut to: Vec<usize> = e
+            .previous
+            .iter()
+            .filter_map(|p| index.get(&(p.rel, p.line)).copied())
+            .collect();
+        if let Some(s) = &e.superseded {
+            linked[i] = true;
+            if let Some(Step {
+                rel: Cow::Borrowed(r),
+                line: Some(l),
+                ..
+            }) = s.chain.first()
+            {
+                to.extend(index.get(&(*r, l.line)).copied());
+            }
+        }
+        for j in to {
+            linked[i] = true;
+            linked[j] = true;
+            let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+            if a != b {
+                parent[a] = b;
+            }
+        }
+    }
+    let newer = |a: usize, b: usize| {
+        let (x, y) = (&all[a], &all[b]);
+        y.date
+            .cmp(&x.date)
+            .then(x.rel.cmp(y.rel))
+            .then(x.line.cmp(&y.line))
+    };
+    // つながり（中は新しい順）
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in (0..n).filter(|&i| linked[i]) {
+        groups.entry(root(&mut parent, i)).or_default().push(i);
+    }
+    let mut groups: Vec<Vec<usize>> = groups.into_values().collect();
+    for g in &mut groups {
+        g.sort_by(|&a, &b| newer(a, b));
+    }
+    groups.sort_by(|a, b| newer(a[0], b[0]));
+
+    let max = view.max;
+    let mut keep = vec![false; n];
+    let mut used = 0;
+    let budget = view.chain_rows.get().min(max);
+    let mut rest: Vec<usize> = (0..n)
+        .filter(|&i| {
+            let e = &all[i];
+            !linked[i]
+                && (!tl.kinds_only || e.kind.is_some())
+                && (!tl.hits_only || hits.contains(&(e.rel, e.line)))
+        })
+        .collect();
+    for g in &groups {
+        let depth = view.depth.get().min(g.len());
+        let taken: Vec<usize> = match view.from {
+            ChainFrom::Latest => g[..depth].to_vec(),
+            ChainFrom::Earliest => g[g.len() - depth..].iter().rev().copied().collect(),
+        };
+        for i in taken {
+            if used < budget {
+                keep[i] = true;
+                used += 1;
+            } else {
+                rest.push(i);
+            }
+        }
+    }
+    rest.sort_by(|&a, &b| newer(a, b));
+    for i in rest.into_iter().take(max - used) {
+        keep[i] = true;
+    }
+    keep
 }
 
 /// 一覧の行の前の行（その行を直接の変更先とする変更の印の行）を添える。印の行はバンドル全体（`[search]
@@ -326,7 +455,7 @@ fn add_previous<'a>(all: &mut Vec<Entry<'a>>, rs: &Resolver<'a, '_>, cfg: &'a Se
     if marks.is_empty() {
         return;
     }
-    let mut index: std::collections::HashMap<(&str, usize), usize> = all
+    let mut index: HashMap<(&str, usize), usize> = all
         .iter()
         .enumerate()
         .map(|(i, e)| ((e.rel, e.line), i))
@@ -389,12 +518,6 @@ fn add_previous<'a>(all: &mut Vec<Entry<'a>>, rs: &Resolver<'a, '_>, cfg: &'a Se
                 .then(a.line.cmp(&b.line))
         });
     }
-    all.sort_by(|a, b| {
-        b.date
-            .cmp(&a.date)
-            .then(a.rel.cmp(b.rel))
-            .then(a.line.cmp(&b.line))
-    });
 }
 
 /// 一覧に出せる行か（空行・表の区切りの行・脚注の定義を除く）。

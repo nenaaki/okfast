@@ -20,6 +20,16 @@ okfast の版を上げると、互換のない変更が入ることがありま�
 - **OKF の仕様が変わると、okfast も互換のない形で変わることがあります。** okfast は、そのとき最新の OKF の仕様に従います。古い版の仕様の読み方との互換は持ちません。OKF は 1.0 になるまで、マイナー版でも互換のない変更を入れてよいことになっています（仕様 §12）。そのため、仕様の版が上がると、同じバンドルでも読むページや結果が変わることがあります
 - **okfast 自体も、1.0 になるまでは互換のない変更を繰り返す可能性が高いです。** コマンドやオプションの名前、出力の書式（JSON を含む）、設定ファイル（`okfast.toml`）のキー、ライブラリの API が、予告なく変わることがあります。スクリプトや AI のクライアントから使っているなら、版を固定し、上げるときは下の一覧で変更を確かめてください
 
+### 0.10.0（未リリース）: 時系列の一覧で、変更のつながりを優先して残す
+
+| 変わったこと | 0.9 まで | 0.10.0 から | 利用者の対応 |
+|---|---|---|---|
+| search の時系列（切り方） | 日付の新しい順に `max` 行で切ってから、前の行を探した | 切る前に変更のつながり（変更の印の行・変更先の行・前の行）を組み立て、つながり用の枠（`[search.timeline] chain_rows`、既定 10 行）から先に埋める。つながりの行は `kinds_only`・`hits_only` に当たらなくても残す。新しい順の行が最大 10 行押し出される | 今までに近い切り方にするなら `chain_rows = 0` |
+| search の時系列（見出し） | `## 時系列（返した範囲の日付つきの行。新しい順）` | `## 時系列（返した範囲の日付つきの行と、変更のつながりの行。新しい順）`（`order = "asc"` なら `古い順`） | 見出しで探しているなら直す |
+| 設定・オプション | — | `[search.timeline]` に `chain_rows`・`chain_depth`・`chain_from`・`order`、search に `--timeline-chain`・`--timeline-depth`・`--timeline-from`・`--timeline-order`（MCP は `timeline_chain` など）を足した | なし（問いに合わせて AI が使い分ける） |
+| ライブラリの API | `timeline::timeline(r, bundle, cfg, max)` | `timeline::timeline(r, bundle, cfg, &View)`（`View::new(&cfg.timeline)` で設定のまま） | 呼び出しを直す |
+| 常駐プロセス | — | やりとりの形式の版を 13 に上げた | 古い常駐プロセスは使われなくなる（自動で新しいものが立つ） |
+
 ### 0.9.0: 置き換えた前の結論へさかのぼる
 
 | 変わったこと | 0.8 まで | 0.9.0 から | 利用者の対応 |
@@ -172,6 +182,8 @@ okfast -b <root> search --recent 0 価格            # 新しい記録を足さ�
 okfast -b <root> search --path "meetings/**" 価格  # この glob のページだけ（複数可。exclude のページも含める）
 okfast -b <root> search --body 3 価格              # 必ず読む範囲と上位 3 範囲の本文も返す（合計 400 行まで）
 okfast -b <root> search --timeline 10 価格         # 時系列の一覧を 10 行まで（既定は設定の [search.timeline] max）
+okfast -b <root> search --timeline-depth 1 価格    # 変更のつながりごとに最新の結論だけ（「今どうなっている？」）
+okfast -b <root> search --timeline-order asc 価格  # 時系列の一覧を古い順に（経緯を時間の順に）
 okfast -b <root> search --json 価格                # 1 行の JSON
 ```
 
@@ -205,7 +217,7 @@ notes/meeting.md:6-7［2026-04-01｜§議題］
 - `--path <glob>` で、検索するページを絞れます（複数可）。`exclude` に当たるページでも、`--path` で明示すれば含めます
 - 抜粋は点の高い当たった行 2 行です。範囲は Read の `offset` = 開始行、`limit` = 終了行 - 開始行 + 1 で読みます
 - **範囲の本文**: `--body N` で、必ず読む範囲と関連度の上位 N 範囲の本文を、範囲の見出しの行のあとに `行番号: 本文` で返します（抜粋の代わり。節の一部なら、その部分だけ）。返した範囲は Read しなくて済みます。合計は `--body-lines`（既定 400 行）まで。上限を超えた範囲から下は今までどおり抜粋だけにし、`（本文は --body-lines の上限を超えるため出さない。Read で読む）` と示します
-- **時系列の一覧**: 返した範囲（必ず読む範囲・上位・新しい記録）の中の、日付の取れる行のうち検索語に当たった行（`hits_only`）を日付の新しい順に並べ、`## 時系列` の下に `日付｜パス:行｜種類｜本文の抜粋` で出します。行の種類（決定・結論など）と「後の記録で変更された」の印は、`[search.timeline]` にパターンで宣言します（okfast は行の意味を知らない）。変更の印のある行は、**印の行のリンクをたどって最新の行を探し**、`｜→ 2026-11-20 に変更（パス:行）→ …｜最新: パス:行（日付）「抜粋」` を付けます（たどった先は範囲の外でもよい。たどれなければ `｜最新は不明（理由）`）。リンクがなければ、同じページと返した範囲の中から変更先の日付の行を探します。**逆向きに、一覧の行を変更先とする印の行（前の行）は、バンドル全体から探して `｜← 前: パス:行（日付「抜粋」）` を付け**、一覧になければ足します（`[search.timeline] back`。足した行には `｜（前の行として足した行）`）。日付の取り方は `date_sources` と同じで、範囲の外の行は前の行のほかは入れません。種類も変更の印も宣言しなければ出しません
+- **時系列の一覧**: 返した範囲（必ず読む範囲・上位・新しい記録）の中の、日付の取れる行のうち検索語に当たった行（`hits_only`）を日付の新しい順に並べ、`## 時系列` の下に `日付｜パス:行｜種類｜本文の抜粋` で出します。行の種類（決定・結論など）と「後の記録で変更された」の印は、`[search.timeline]` にパターンで宣言します（okfast は行の意味を知らない）。変更の印のある行は、**印の行のリンクをたどって最新の行を探し**、`｜→ 2026-11-20 に変更（パス:行）→ …｜最新: パス:行（日付）「抜粋」` を付けます（たどった先は範囲の外でもよい。たどれなければ `｜最新は不明（理由）`）。リンクがなければ、同じページと返した範囲の中から変更先の日付の行を探します。**逆向きに、一覧の行を変更先とする印の行（前の行）は、バンドル全体から探して `｜← 前: パス:行（日付「抜粋」）` を付け**、一覧になければ足します（`[search.timeline] back`。足した行には `｜（前の行として足した行）`）。**一覧を `max` 行に切るときは、変更のつながり（印の行・変更先の行・前の行）を先に残します**（`chain_rows` 行ぶん。つながり 1 つから出す行数は `chain_depth`、取る端は `chain_from`、並びは `order`。検索ごとに `--timeline-chain`・`--timeline-depth`・`--timeline-from`・`--timeline-order` で変えられ、AI が問いに合わせて使い分ける。表は [skills/okfast-search/SKILL.md](skills/okfast-search/SKILL.md)）。日付の取り方は `date_sources` と同じで、範囲の外の行は前の行のほかは入れません。種類も変更の印も宣言しなければ出しません
 - 終了コードは、範囲ありが 0、なしが 1、エラーが 2 です
 
 設定の書き方は [docs/config.md](docs/config.md) の `[search.sections]`・`[search.recent]`・`[search.must_read]`・`[search.timeline]` にあります。
@@ -234,7 +246,7 @@ notes/meeting.md:6-7［2026-04-01｜§議題］
 - `ranges` は出す範囲を、必ず読む範囲（`must`）→ 上位 → 新しい記録（`recent`）の順に並べます。`stale` は、ページの `stale_after` が切れているか書式の誤りか（上の「期限の切れたページ」）。`rest` は出さなかった範囲（順位順）
 - `section` は節全体の行、`partial` は節の一部を切り出したか、`meta` は `show_keys` の値です。`hits` は範囲の中の当たった行すべて（1 行 300 文字まで）
 - `body` は `--body` で返した範囲の本文（行番号つき。1 行 2000 文字まで）、返さなかった範囲では `null`。`body_over_limit` は、本文を求めたが `--body-lines` の上限を超えたので返さなかったか
-- `timeline` は時系列の一覧（日付の新しい順）。`kind` は種類の名前（なければ `null`）、`superseded` は変更の印があるか、`superseded_by` は印の中身 `{date, rel, line}`（変更先の日付と、直接の変更先の行。分からなければ `null`）。`chain` はたどった変更先 `[{date, rel, line}]`（印の行の次から順に。行が決まらなければ `line` が `null`、リンク切れなら `rel` はリンク先のパス）、`chain_end` は止まった理由（`latest`・`no_link`・`not_found`・`broken_link`・`cycle`・`max`。印がなければ `null`）、`latest` は最新の行 `{date, rel, line, kind, text}`（`chain_end` が `latest` のときだけ）。`previous` はこの行を変更先とする印の行 `[{date, rel, line, text}]`、`back` は前の行としてバンドル全体から足した行か
+- `timeline` は時系列の一覧（`order` の順。既定は日付の新しい順）。`kind` は種類の名前（なければ `null`）、`superseded` は変更の印があるか、`superseded_by` は印の中身 `{date, rel, line}`（変更先の日付と、直接の変更先の行。分からなければ `null`）。`chain` はたどった変更先 `[{date, rel, line}]`（印の行の次から順に。行が決まらなければ `line` が `null`、リンク切れなら `rel` はリンク先のパス）、`chain_end` は止まった理由（`latest`・`no_link`・`not_found`・`broken_link`・`cycle`・`max`。印がなければ `null`）、`latest` は最新の行 `{date, rel, line, kind, text}`（`chain_end` が `latest` のときだけ）。`previous` はこの行を変更先とする印の行 `[{date, rel, line, text}]`、`back` は前の行としてバンドル全体から足した行か
 - 範囲の `supersedes` は置き換えた前のページ `[{rel, from, to, heading, date, status, depth, via}]`（`depth` は何段前か、`via` は `superseded_by` か `supersedes_keys` のキーの名前）、`supersedes_more` は `chain_max` 段で止めてさらに前があるか、`back_of` は `back_ranges` で足した範囲なら置き換えた先のページ
 - `headings` は節の見出しの階層（いちばん上から）、`heading` はその最後の見出しです。`topic` はページの主題の度合い `share`（0〜1）、`boosted` は辞書の boost のリンク先か。`topics` は主題のページを `share` の高い順に並べたもの（`family` は `[families]` の家族の代表のページ。付随するページは代表のすぐ下）、`paths` は `--path` の glob です
 
