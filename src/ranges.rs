@@ -7,8 +7,8 @@
 //! - 行の点は BM25。行を 1 つの文書とし、語ごとの idf（ありふれた語は軽い）と行の長さで決める。tf は既定では
 //!   行の中の出現回数（`tf = "count"`。効きは `k1` で頭打ち、行の長さは `b` で補正）、`"binary"` なら 0/1。
 //!   脚注の定義の行（`skip_footnotes`）とリンクの行き先は当たりに数えない
-//! - 主題のページ（`topic_keys` の値か辞書の boost に語が当たったページ）は、当たった語の idf の割合 `share` を
-//!   取り、行の点に `1 + share` を掛ける（全語に当たるページほど強く、1 語だけなら少し上がる）
+//! - 主題のページ（`topic_keys` の値か辞書の boost に語が当たったページ）は、当たった語の重さの割合 `share` を
+//!   取り（重さは既定では行の idf、`topic_idf = "pages"` なら `topic_keys` の値に語が入るページの数の idf）、行の点に `1 + share` を掛ける（全語に当たるページほど強く、1 語だけなら少し上がる）
 //! - 範囲の点は、既定（`decay`）では当たった行の点を高い順に並べて 1・1/2・1/4… を掛けて足す。`max` では
 //!   語ごとに範囲の中で最も高い行の点を取って足す
 //! - 順位は点の高い順（同点なら日付の新しい順）
@@ -19,7 +19,7 @@
 
 use crate::aliases::Dictionary;
 use crate::bundle::{Bundle, Page};
-use crate::config::{SearchConfig, SectionScore, TermFrequency};
+use crate::config::{SearchConfig, SectionScore, TermFrequency, TopicIdf};
 use crate::dates::{self, Date};
 use crate::error::Result;
 use crate::normalize::fold;
@@ -103,7 +103,7 @@ pub struct Range<'a> {
     pub date: Option<Date>,
     /// 主題のページ（辞書の boost）の範囲か。
     pub boosted: bool,
-    /// ページの主題の度合い（`topic_keys` の値と辞書の boost に当たった語の idf の割合。0〜1）。
+    /// ページの主題の度合い（`topic_keys` の値と辞書の boost に当たった語の重さの割合。0〜1。重さは `topic_idf`）。
     pub topic: f64,
     /// 種類。
     pub kind: Kind,
@@ -229,6 +229,7 @@ pub fn search_ranges<'a>(
             skip_footnotes: cfg.sections.skip_footnotes,
             skip_link_targets: true,
             count_terms: cfg.sections.tf == TermFrequency::Count,
+            topic_masks: cfg.topic_idf == TopicIdf::Pages,
         },
     )?;
     let (searched, excluded) = if need_all {
@@ -285,8 +286,33 @@ pub fn search_ranges<'a>(
             (1.0 + (n - d + 0.5) / (d + 0.5)).ln()
         })
         .collect();
-    let idf_sum: f64 = idf.iter().sum();
-    // 主題の度合い: topic_keys の値か辞書の boost に当たった語の idf の割合
+    // 主題の度合いの語の重さ: 既定は行の idf。`pages` なら、topic_keys の値に語が入るページ（辞書の boost で
+    // 指されたページを含む）の数の idf（N は検索したページの数）
+    let topic_idf: Vec<f64> = match cfg.topic_idf {
+        TopicIdf::Lines => idf.clone(),
+        TopicIdf::Pages => {
+            let mut d = vec![0usize; n_terms];
+            for (rel, mask) in &r.topic_masks {
+                if is_excluded(rel) {
+                    continue;
+                }
+                for (t, c) in d.iter_mut().enumerate() {
+                    if mask & (1 << t) != 0 {
+                        *c += 1;
+                    }
+                }
+            }
+            let n = searched as f64;
+            d.iter()
+                .map(|&d| {
+                    let d = d as f64;
+                    (1.0 + (n - d + 0.5) / (d + 0.5)).ln()
+                })
+                .collect()
+        }
+    };
+    let idf_sum: f64 = topic_idf.iter().sum();
+    // 主題の度合い: topic_keys の値か辞書の boost に当たった語の重さの割合
     let share_of = |f: &FileHits<'a>| -> f64 {
         if idf_sum <= 0.0 {
             return 0.0;
@@ -296,7 +322,7 @@ pub fn search_ranges<'a>(
                 f.topic_terms & (1 << t) != 0
                     || q.terms[t].expansion.boost.iter().any(|b| b == f.rel)
             })
-            .fold(0.0, |acc, t| acc + idf[t]);
+            .fold(0.0, |acc, t| acc + topic_idf[t]);
         got / idf_sum
     };
 

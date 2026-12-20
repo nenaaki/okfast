@@ -5,7 +5,7 @@
 
 use crate::aliases::{BuildReport, Dictionary};
 use crate::bundle::Bundle;
-use crate::config::Config;
+use crate::config::{Config, TopicIdf};
 use crate::dates;
 use crate::error::Result;
 use crate::markdown;
@@ -572,8 +572,12 @@ fn check_search_ranges(bundle: &Bundle, config: &Config, report: &mut Report) ->
 
     {
         let mut s = SectionBuilder::new(format!(
-            "[search] topic_keys = [{}]",
-            sc.topic_keys.join(", ")
+            "[search] topic_keys = [{}]・topic_idf = {}",
+            sc.topic_keys.join(", "),
+            match sc.topic_idf {
+                TopicIdf::Lines => "lines",
+                TopicIdf::Pages => "pages",
+            }
         ));
         if sc.topic_keys.is_empty() {
             s.info("主題のページは辞書の boost だけで決める");

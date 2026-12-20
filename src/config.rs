@@ -173,6 +173,18 @@ pub struct TrustConfig {
     pub allow: Vec<String>,
 }
 
+/// 主題の度合い（`share`）の語の重さの測り方。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TopicIdf {
+    /// 本文で語に当たった行の数の idf（BM25 の行の点と同じ重さ）。
+    #[default]
+    Lines,
+    /// `topic_keys` の値（題名・説明・タグなど）に語が入るページの数の idf。観点の語（「経緯」「未決」など）が
+    /// 主題の語より重くなりにくい。
+    Pages,
+}
+
 /// 検索の設定。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -184,6 +196,10 @@ pub struct SearchConfig {
     /// （`title` がないページはファイル名を使う）。
     #[serde(default = "default_topic_keys")]
     pub topic_keys: Vec<String>,
+    /// 主題の度合いの語の重さの測り方（`lines` は本文で当たった行の数、`pages` は `topic_keys` の値に語が
+    /// 入るページの数）。
+    #[serde(default)]
+    pub topic_idf: TopicIdf,
     /// `search` の範囲の見出しに値を出す frontmatter のキー（例: `["credibility"]`）。
     #[serde(default)]
     pub show_keys: Vec<String>,
@@ -206,6 +222,7 @@ impl Default for SearchConfig {
         SearchConfig {
             exclude: Vec::new(),
             topic_keys: default_topic_keys(),
+            topic_idf: TopicIdf::default(),
             show_keys: Vec::new(),
             sections: SectionsConfig::default(),
             recent: RecentConfig::default(),

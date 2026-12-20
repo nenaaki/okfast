@@ -436,6 +436,54 @@ fn topic_pages_raise_scores_instead_of_coming_first() {
 }
 
 #[test]
+fn topic_idf_pages_weighs_terms_by_topic_pages() {
+    // 「与信」は本文の多くの行に出る（行の idf は軽い）が、題名に入るのは 1 ページだけ。
+    // 「経緯」は本文に 1 行だけ（行の idf は重い）だが、多くのページの説明に入る
+    let credit = "---\ntype: Note\ntitle: 与信管理\n---\n# 概要\n与信の枠。\n与信の審査。\n与信の見直し。\n与信の上限。\n\n## 経緯\n与信の枠を決めた。\n";
+    let meeting = |n: u32| {
+        format!(
+            "---\ntype: Meeting\ntitle: 定例 {n}\ndescription: 経緯の記録\n---\n# 議事\n与信の話。\n"
+        )
+    };
+    let filler = format!("{FM}# 本文\n別の話。\n");
+    let (m1, m2, m3) = (meeting(1), meeting(2), meeting(3));
+    let root = bundle_dir(
+        "topicidf",
+        &[
+            ("credit.md", credit),
+            ("m1.md", &m1),
+            ("m2.md", &m2),
+            ("m3.md", &m3),
+            ("f1.md", &filler),
+            ("f2.md", &filler),
+            ("f3.md", &filler),
+            ("f4.md", &filler),
+        ],
+    );
+    let keys = "[search]\ntopic_keys = [\"title\", \"description\"]\n";
+    let first = |v: &Value| v["topics"][0]["rel"].as_str().unwrap().to_string();
+    // 既定（lines）では、説明に「経緯」と書いただけのページが主題のページの 1 位になる
+    let v = json(&root, keys, &["与信", "経緯"], SearchOptions::default());
+    assert!(first(&v).starts_with('m'), "{v}");
+    let lines = json(
+        &root,
+        &format!("{keys}topic_idf = \"lines\"\n"),
+        &["与信", "経緯"],
+        SearchOptions::default(),
+    );
+    assert_eq!(v, lines);
+    // pages なら、題名が主題の語のページが 1 位
+    let v = json(
+        &root,
+        &format!("{keys}topic_idf = \"pages\"\n"),
+        &["与信", "経緯"],
+        SearchOptions::default(),
+    );
+    assert_eq!(first(&v), "credit.md", "{v}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn footnote_definitions_and_link_targets_are_not_hits() {
     let body = format!(
         "{FM}# 本文\n導入の時期は未定[^m1]。\n\n# 関連\n- [議事録](/meetings/price-review.md)\n- [価格表](/price.md)\n\n\
