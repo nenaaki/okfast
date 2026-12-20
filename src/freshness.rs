@@ -6,6 +6,9 @@
 //!   超えて新しいものを出す。前提は `keys`（このページが前提にするページ）・`reverse`（このページが響くページ）・
 //!   `sources`（`resource`・`sources[].resource`）から取る。`deprecated` のページは見直さないので出さない
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
 use crate::bundle::{Bundle, Page};
 use crate::config::{AsOf, ConclusionsConfig, DepsConfig};
 use crate::dates::{self, Date};
@@ -66,11 +69,30 @@ pub fn conclusions<'a>(
 ) -> Result<Conclusions<'a>> {
     let scope = compile_globset(&cfg.paths)?;
     let only = compile_globset(paths)?;
-    let skip: Vec<String> = cfg
+    let skip: Vec<&str> = cfg
         .skip_headings
         .iter()
-        .map(|w| w.trim().to_string())
+        .map(|w| w.trim())
+        .filter(|w| !w.is_empty())
         .collect();
+    // 時点の書式は空白を除いて照合するので、先に除いておく
+    let ways: Vec<Way<'_>> = cfg
+        .as_of
+        .iter()
+        .map(|w| match w {
+            AsOf::Pattern(p) => Way::Pattern(p.split_whitespace().collect()),
+            AsOf::Column { column } => Way::Column(column),
+        })
+        .collect();
+    // 代表のページ → 家族に付随するページ
+    let mut members: HashMap<&str, Vec<&'a Page>> = HashMap::new();
+    if !fam.is_empty() {
+        for m in &bundle.pages {
+            if let Some(r) = fam.rep_of(&m.rel) {
+                members.entry(r).or_default().push(m);
+            }
+        }
+    }
     let mut out = Conclusions::default();
     for p in &bundle.pages {
         let rel = p.rel.as_str();
@@ -97,10 +119,14 @@ pub fn conclusions<'a>(
             .iter()
             .find(|x| x.level <= h.level)
             .map_or(usize::MAX, |x| x.line);
-        let lines: Vec<&str> = p.body().lines().collect();
-        let sec = &lines[h.line..end.min(lines.len())];
+        let sec: Vec<&str> = p
+            .body()
+            .lines()
+            .skip(h.line)
+            .take(end.saturating_sub(h.line))
+            .collect();
         let base = dates::generated_at(p).unwrap_or_else(|| dates::Timestamp::now().date);
-        let Some(as_of) = as_of(sec, &cfg.as_of, base) else {
+        let Some(as_of) = as_of(&sec, &ways, base) else {
             out.undated.push(Undated {
                 rel,
                 line: first + h.line,
@@ -112,10 +138,7 @@ pub fn conclusions<'a>(
         let mut scan = |page: &'a Page, from: usize| {
             let o = page.outline();
             for x in o.headings.iter().filter(|x| x.line >= from) {
-                if skip
-                    .iter()
-                    .any(|w| !w.is_empty() && x.text.contains(w.as_str()))
-                {
+                if skip.iter().any(|w| x.text.contains(w)) {
                     continue;
                 }
                 for d in loose_dates(&x.text, as_of) {
@@ -131,11 +154,7 @@ pub fn conclusions<'a>(
             }
         };
         scan(p, end);
-        for m in bundle
-            .pages
-            .iter()
-            .filter(|m| fam.rep_of(&m.rel) == Some(rel))
-        {
+        for &m in members.get(rel).into_iter().flatten() {
             scan(m, 0);
         }
         if let Some((d, newer_rel, newer_line, heading)) = latest {
@@ -157,19 +176,26 @@ pub fn conclusions<'a>(
     Ok(out)
 }
 
+/// 時点の取り方（[`AsOf`] の書式は空白を除いたもの）。
+enum Way<'c> {
+    Pattern(String),
+    Column(&'c str),
+}
+
 /// 結論の節の時点。`as_of` を順に試す。
-fn as_of(sec: &[&str], ways: &[AsOf], base: Date) -> Option<Date> {
+fn as_of(sec: &[&str], ways: &[Way<'_>], base: Date) -> Option<Date> {
+    let mut squeezed = String::new();
     for w in ways {
         let found = match w {
-            AsOf::Pattern(pat) => {
+            Way::Pattern(pat) => {
                 // 文字の並びの空白は、あってもなくてもよい
                 sec.iter().find_map(|l| {
-                    let squeezed: String = l.split_whitespace().collect();
-                    let pat: String = pat.split_whitespace().collect();
-                    read_mark(&pat, &squeezed, None).flatten()
+                    squeezed.clear();
+                    squeezed.extend(l.split_whitespace());
+                    read_mark(pat, &squeezed, None).flatten()
                 })
             }
-            AsOf::Column { column } => {
+            Way::Column(column) => {
                 let mut col: Option<usize> = None;
                 let mut best: Option<Date> = None;
                 for l in sec {
@@ -272,6 +298,33 @@ pub fn loose_dates(s: &str, base: Date) -> Vec<Date> {
     out
 }
 
+/// 依存をどこでつないだか。表示は `キー`・`出典`・`キー（書いてあるページ から）`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Via<'a> {
+    /// `keys` のキー。
+    Key(&'a str),
+    /// `resource`・`sources[].resource`。
+    Source,
+    /// `reverse` のキーと、それを書いたページ。
+    Reverse(&'a str, &'a str),
+}
+
+impl std::fmt::Display for Via<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Via::Key(k) => f.write_str(k),
+            Via::Source => f.write_str("出典"),
+            Via::Reverse(k, rel) => write!(f, "{k}（{rel} から）"),
+        }
+    }
+}
+
+impl serde::Serialize for Via<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
 /// 前提が後から変わったページ。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stale<'a> {
@@ -280,7 +333,7 @@ pub struct Stale<'a> {
     /// 前提のページ。
     pub to: &'a str,
     /// どのキーでつないだか（`reverse` のキーなら、書いてあるページも）。
-    pub via: String,
+    pub via: Via<'a>,
     /// `from` の `generated.at`。
     pub from_at: dates::Timestamp,
     /// `to` の `generated.at`。
@@ -297,7 +350,7 @@ pub struct Missing<'a> {
     /// 解決したパス（ページがない）。
     pub target: String,
     /// キー。
-    pub via: String,
+    pub via: Via<'a>,
 }
 
 /// 依存の検査の結果。
@@ -312,15 +365,15 @@ pub struct Deps<'a> {
 }
 
 /// ページ間の依存を調べる。`paths` が空でなければ、前提にするページ（`from`）がその glob に当たるものだけ。
-pub fn deps<'a>(bundle: &'a Bundle, cfg: &DepsConfig, paths: &[String]) -> Result<Deps<'a>> {
+pub fn deps<'a>(bundle: &'a Bundle, cfg: &'a DepsConfig, paths: &[String]) -> Result<Deps<'a>> {
     let exclude = compile_globset(&cfg.exclude)?;
     let only = compile_globset(paths)?;
     let wanted = |from: &str, to: &str| -> bool {
         (paths.is_empty() || only.is_match(from)) && !exclude.is_match(to)
     };
-    let mut edges: Vec<(&'a str, &'a str, String)> = Vec::new();
+    let mut edges: Vec<(&'a str, &'a str, Via<'a>)> = Vec::new();
     let mut out = Deps::default();
-    let mut add = |from: &'a str, to: &'a str, via: String| {
+    let mut add = |from: &'a str, to: &'a str, via: Via<'a>| {
         if !edges.iter().any(|e| e.0 == from && e.1 == to) {
             edges.push((from, to, via));
         }
@@ -328,20 +381,18 @@ pub fn deps<'a>(bundle: &'a Bundle, cfg: &DepsConfig, paths: &[String]) -> Resul
     for p in &bundle.pages {
         let rel = p.rel.as_str();
         let fm = p.frontmatter();
-        let mut targets: Vec<(String, String)> = Vec::new();
+        let mut targets: Vec<(Cow<'a, str>, Via<'a>)> = Vec::new();
         for k in &cfg.keys {
-            for v in fm.strings(k) {
-                targets.push((v, k.clone()));
-            }
+            targets.extend(fm.strings(k).into_iter().map(|v| (v, Via::Key(k))));
         }
         if cfg.sources {
             if let Some(v) = fm.string("resource") {
-                targets.push((v, "出典".to_string()));
+                targets.push((v, Via::Source));
             }
             if let Some(yaml_rust2::Yaml::Array(a)) = fm.get("sources") {
                 for s in a {
                     if let Some(v) = s["resource"].as_str() {
-                        targets.push((v.to_string(), "出典".to_string()));
+                        targets.push((Cow::Borrowed(v), Via::Source));
                     }
                 }
             }
@@ -352,7 +403,9 @@ pub fn deps<'a>(bundle: &'a Bundle, cfg: &DepsConfig, paths: &[String]) -> Resul
             };
             match bundle.page(&t) {
                 Some(b) => add(rel, b.rel.as_str(), via),
-                None if (v.trim_end().ends_with(".md") || via != "出典") && wanted(rel, &t) => {
+                None if (v.trim_end().ends_with(".md") || via != Via::Source)
+                    && wanted(rel, &t) =>
+                {
                     out.missing.push(Missing {
                         rel,
                         target: t,
@@ -366,11 +419,11 @@ pub fn deps<'a>(bundle: &'a Bundle, cfg: &DepsConfig, paths: &[String]) -> Resul
             for v in fm.strings(k) {
                 if let Some(PathTarget::Bundle(t)) = resolve_path(rel, &v) {
                     match bundle.page(&t) {
-                        Some(a) => add(a.rel.as_str(), rel, format!("{k}（{rel} から）")),
+                        Some(a) => add(a.rel.as_str(), rel, Via::Reverse(k, rel)),
                         None if wanted(&t, rel) => out.missing.push(Missing {
                             rel,
                             target: t,
-                            via: k.clone(),
+                            via: Via::Key(k),
                         }),
                         None => {}
                     }

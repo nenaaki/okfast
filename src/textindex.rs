@@ -23,6 +23,7 @@ pub struct TextIndex {
     folded_starts: Vec<u32>,
     /// NFKC の結果が本文と同じなら `None`（本文をそのまま使う）。
     nfkc: Option<String>,
+    /// `nfkc` での各行の開始位置。`nfkc` が `None` なら空（`orig` を使う）。
     nfkc_starts: Vec<u32>,
 }
 
@@ -68,9 +69,6 @@ impl TextIndex {
             fold_append(n, &mut folded);
             folded.push('\n');
         }
-        if nfkc.is_none() {
-            nfkc_starts = orig.clone();
-        }
         TextIndex {
             orig,
             orig_end,
@@ -114,7 +112,16 @@ impl TextIndex {
 
     /// `nfkc` の位置が何行目か（0 始まり）。
     pub fn nfkc_line(&self, pos: usize) -> usize {
-        line_of(&self.nfkc_starts, pos)
+        line_of(self.nfkc_starts(), pos)
+    }
+
+    /// `nfkc` での各行の開始位置。
+    fn nfkc_starts(&self) -> &[u32] {
+        if self.nfkc.is_some() {
+            &self.nfkc_starts
+        } else {
+            &self.orig
+        }
     }
 
     /// i 行目（0 始まり）の元の内容。
@@ -157,7 +164,7 @@ mod tests {
             assert_eq!(ix.folded_line(ix.folded_starts[i] as usize), i);
             let (a, b) = ix.folded_line_range(i);
             assert_eq!(&ix.folded()[a..b], folded[i]);
-            assert_eq!(ix.nfkc_line(ix.nfkc_starts[i] as usize), i);
+            assert_eq!(ix.nfkc_line(ix.nfkc_starts()[i] as usize), i);
         }
     }
 

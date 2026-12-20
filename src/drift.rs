@@ -31,11 +31,11 @@ use std::hash::{Hash, Hasher};
 
 /// drift の指定。
 #[derive(Debug, Clone, Default)]
-pub struct Options {
+pub struct Options<'o> {
     /// 除外を無視してすべてのページを見る。
     pub include_all: bool,
     /// 空でなければ、この glob に当たるページの行だけを候補にする（印の行はバンドル全体から集める）。
-    pub paths: Vec<String>,
+    pub paths: &'o [String],
     /// 似ている度合いの下限（`None` なら設定の `[drift] min_score`）。
     pub min_score: Option<f64>,
 }
@@ -233,12 +233,16 @@ fn line_grams(page: &Page, i: usize, text: &str) -> Vec<u64> {
 }
 
 /// バンドルから、最新の結論に追いついていない記述の候補を探す。
-pub fn drift<'a>(bundle: &'a Bundle, config: &'a Config, opt: &Options) -> Result<DriftResult<'a>> {
+pub fn drift<'a>(
+    bundle: &'a Bundle,
+    config: &'a Config,
+    opt: &Options<'_>,
+) -> Result<DriftResult<'a>> {
     let cfg = &config.search;
     let tl = &cfg.timeline;
     let min_score = opt.min_score.unwrap_or(config.drift.min_score);
     let exclude = compile_globset(&cfg.exclude)?;
-    let paths = compile_globset(&opt.paths)?;
+    let paths = compile_globset(opt.paths)?;
     let sources = cfg.recent.sources();
     let pages: Vec<&'a Page> = bundle
         .pages

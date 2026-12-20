@@ -35,7 +35,7 @@ use std::collections::HashMap;
 
 /// 検索の指定。
 #[derive(Debug, Clone, Default)]
-pub struct RangeOptions {
+pub struct RangeOptions<'o> {
     /// 除外を無視してすべてのページを検索する。
     pub include_all: bool,
     /// 短い略語の最大文字数。
@@ -51,7 +51,7 @@ pub struct RangeOptions {
     /// 関連度ではなく日付の新しい順に並べる（新しい記録は足さない）。
     pub sort_date: bool,
     /// 空でなければ、この glob に当たるページだけを検索する（`exclude` に当たるページも含める）。
-    pub paths: Vec<String>,
+    pub paths: &'o [String],
 }
 
 /// 範囲の種類。
@@ -219,10 +219,10 @@ pub fn search_ranges<'a>(
     q: &Query,
     cfg: &SearchConfig,
     fam: &Families<'a>,
-    opt: &RangeOptions,
+    opt: &RangeOptions<'_>,
 ) -> Result<RangeResult<'a>> {
     let exclude = compile_globset(&cfg.exclude)?;
-    let paths = compile_globset(&opt.paths)?;
+    let paths = compile_globset(opt.paths)?;
     let scoped = !opt.paths.is_empty();
     let is_excluded = |rel: &str| {
         if scoped {
@@ -238,15 +238,11 @@ pub fn search_ranges<'a>(
         dict,
         q,
         &Options {
-            exclude: if need_all {
-                Vec::new()
-            } else {
-                cfg.exclude.clone()
-            },
+            exclude: if need_all { &[] } else { &cfg.exclude },
             include_all: opt.include_all,
             short_max: opt.short_max,
-            paths: opt.paths.clone(),
-            topic_keys: cfg.topic_keys.clone(),
+            paths: opt.paths,
+            topic_keys: &cfg.topic_keys,
             skip_footnotes: cfg.sections.skip_footnotes,
             skip_link_targets: true,
             count_terms: cfg.sections.tf == TermFrequency::Count,
@@ -309,8 +305,8 @@ pub fn search_ranges<'a>(
         .collect();
     // 主題の度合いの語の重さ: 既定は行の idf。`pages` なら、topic_keys の値に語が入るページ（辞書の boost で
     // 指されたページを含む）の数の idf（N は検索したページの数）
-    let topic_idf: Vec<f64> = match cfg.topic_idf {
-        TopicIdf::Lines => idf.clone(),
+    let topic_idf: std::borrow::Cow<'_, [f64]> = match cfg.topic_idf {
+        TopicIdf::Lines => std::borrow::Cow::Borrowed(&idf),
         TopicIdf::Pages => {
             let mut d = vec![0usize; n_terms];
             for (rel, mask) in &r.topic_masks {
@@ -329,7 +325,8 @@ pub fn search_ranges<'a>(
                     let d = d as f64;
                     (1.0 + (n - d + 0.5) / (d + 0.5)).ln()
                 })
-                .collect()
+                .collect::<Vec<_>>()
+                .into()
         }
     };
     let idf_sum: f64 = topic_idf.iter().sum();

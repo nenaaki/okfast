@@ -19,13 +19,13 @@ pub const KEY: &str = "stale_after";
 
 /// stale の指定。
 #[derive(Debug, Clone)]
-pub struct Options {
+pub struct Options<'o> {
     /// どの時点で調べるか。
     pub at: Timestamp,
     /// 0 より大きければ、`at` からこの秒数のうちに切れるページも出す。
     pub within_secs: i64,
     /// 空でなければ、この glob に当たるページだけを見る（`exclude` に当たるページも含める）。
-    pub paths: Vec<String>,
+    pub paths: &'o [String],
     /// `[search] exclude` を無視する。
     pub include_all: bool,
 }
@@ -118,9 +118,13 @@ pub fn page_state(page: &Page, at: Timestamp, within_secs: i64) -> Option<State>
 }
 
 /// `stale_after` を持つページを調べる。
-pub fn stale<'a>(bundle: &'a Bundle, config: &Config, opt: &Options) -> Result<StaleResult<'a>> {
+pub fn stale<'a>(
+    bundle: &'a Bundle,
+    config: &Config,
+    opt: &Options<'_>,
+) -> Result<StaleResult<'a>> {
     let exclude = compile_globset(&config.search.exclude)?;
-    let paths = compile_globset(&opt.paths)?;
+    let paths = compile_globset(opt.paths)?;
     let pages: Vec<&Page> = bundle
         .pages
         .iter()

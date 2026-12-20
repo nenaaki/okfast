@@ -5,6 +5,7 @@
 //! YAML は 1.2 の core schema で読む（§4。`yes`・`on` は文字列のまま）。
 //! null・空文字・空リストは、キーがないのと同じに扱う（§11.2）。
 
+use std::borrow::Cow;
 use yaml_rust2::{Yaml, YamlLoader};
 
 /// 1 ページの frontmatter。
@@ -27,9 +28,7 @@ impl Frontmatter {
     /// キーの値（そのまま）。null・空文字・空リストは `None`（OKF 0.3 §11.2）。
     pub fn get(&self, key: &str) -> Option<&Yaml> {
         match &self.root {
-            Some(Yaml::Hash(h)) => h
-                .get(&Yaml::String(key.to_string()))
-                .filter(|v| !is_empty(v)),
+            Some(Yaml::Hash(h)) => lookup(h, key),
             _ => None,
         }
     }
@@ -38,9 +37,7 @@ impl Frontmatter {
     pub fn get_path(&self, keys: &[&str]) -> Option<&Yaml> {
         let (first, rest) = keys.split_first()?;
         rest.iter().try_fold(self.get(first)?, |v, k| match v {
-            Yaml::Hash(h) => h
-                .get(&Yaml::String((*k).to_string()))
-                .filter(|v| !is_empty(v)),
+            Yaml::Hash(h) => lookup(h, k),
             _ => None,
         })
     }
@@ -62,7 +59,8 @@ impl Frontmatter {
     }
 
     /// キーの値をスカラーの文字列の並びとして取る（スカラーなら 1 件、配列なら各要素）。
-    pub fn strings(&self, key: &str) -> Vec<String> {
+    /// 文字列の値は借りる（数・真偽値だけ文字列を作る）。
+    pub fn strings(&self, key: &str) -> Vec<Cow<'_, str>> {
         match self.get(key) {
             Some(Yaml::Array(a)) => a.iter().filter_map(scalar).collect(),
             Some(v) => scalar(v).into_iter().collect(),
@@ -70,13 +68,13 @@ impl Frontmatter {
         }
     }
 
-    /// キーの値を 1 つの文字列として取る。
-    pub fn string(&self, key: &str) -> Option<String> {
+    /// キーの値を 1 つの文字列として取る。文字列の値は借りる（数・真偽値だけ文字列を作る）。
+    pub fn string(&self, key: &str) -> Option<Cow<'_, str>> {
         self.get(key).and_then(scalar)
     }
 
     /// OKF の `type`。
-    pub fn okf_type(&self) -> Option<String> {
+    pub fn okf_type(&self) -> Option<Cow<'_, str>> {
         self.string("type")
     }
 
@@ -96,13 +94,21 @@ fn is_empty(v: &Yaml) -> bool {
     }
 }
 
-fn scalar(v: &Yaml) -> Option<String> {
+fn scalar(v: &Yaml) -> Option<Cow<'_, str>> {
     match v {
-        Yaml::String(s) | Yaml::Real(s) => Some(s.clone()),
-        Yaml::Integer(i) => Some(i.to_string()),
-        Yaml::Boolean(b) => Some(b.to_string()),
+        Yaml::String(s) | Yaml::Real(s) => Some(Cow::Borrowed(s)),
+        Yaml::Integer(i) => Some(Cow::Owned(i.to_string())),
+        Yaml::Boolean(b) => Some(Cow::Owned(b.to_string())),
         _ => None,
     }
+}
+
+/// マッピングのキーの値。空の値は `None`。frontmatter のキーは少ないので、照合用の `Yaml` を作らずに順になめる。
+fn lookup<'y>(h: &'y yaml_rust2::yaml::Hash, key: &str) -> Option<&'y Yaml> {
+    h.iter()
+        .find(|(k, _)| k.as_str() == Some(key))
+        .map(|(_, v)| v)
+        .filter(|v| !is_empty(v))
 }
 
 /// 文書を frontmatter（YAML 部分）と本文に分ける。
