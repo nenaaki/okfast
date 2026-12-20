@@ -23,10 +23,12 @@ use crate::config::{SearchConfig, SectionScore, TermFrequency, TopicIdf};
 use crate::dates::{self, Date};
 use crate::error::Result;
 use crate::families::Families;
+use crate::markdown::{PathTarget, resolve_path};
 use crate::normalize::fold;
 use crate::search::{self, FileHits, LineHit, Options, Query};
 use crate::sections::heading_of;
 use crate::selector::{compile_glob, compile_globset};
+use crate::status::Status;
 use rayon::prelude::*;
 use std::collections::HashMap;
 
@@ -108,6 +110,8 @@ pub struct Range<'a> {
     pub topic: f64,
     /// 種類。
     pub kind: Kind,
+    /// 未解決のページ（`[search.must_read] open_issues`）として必ず読む範囲なら、効く先の主題のページ。
+    pub open_issue: Option<&'a str>,
 }
 
 impl<'a> Range<'a> {
@@ -349,7 +353,19 @@ pub fn search_ranges<'a>(
             .fold(0.0, |acc, t| acc + topic_idf[t]);
         got / idf_sum
     };
-    let shares: Vec<f64> = kept.iter().map(|(f, _, _)| share_of(f)).collect();
+    // status が deprecated か一覧にない値のページ（OKF 0.3 §5.4）の点と主題の度合いに掛ける倍率
+    let demote = cfg.status.demote;
+    let factor_of = |page: &Page| -> f64 {
+        if demote < 1.0 && Status::of(page).is_not_current() {
+            demote
+        } else {
+            1.0
+        }
+    };
+    let shares: Vec<f64> = kept
+        .iter()
+        .map(|(f, _, _)| share_of(f) * factor_of(f.page))
+        .collect();
     // 家族の主題の度合い（家族の最大値）と当たった行の数（家族の合計）。代表のページの rel ごと
     let mut family: HashMap<&'a str, (f64, usize)> = HashMap::new();
     if !fam.is_empty() {
@@ -381,7 +397,7 @@ pub fn search_ranges<'a>(
             let ix = page.text_index();
             let first = page.body_line();
             let share = if ex { own } else { family_share(f.rel, own) };
-            let mult = 1.0 + share;
+            let mult = (1.0 + share) * factor_of(page);
             let line_dates = (!sources.is_empty())
                 .then(|| dates::cached_line_dates(page, &sources, &cfg.recent.table_columns));
             let mut per_term = Vec::with_capacity(hs.len());
@@ -498,7 +514,55 @@ pub fn search_ranges<'a>(
             .then(b.hits.len().cmp(&a.hits.len()))
             .then(a.rel.cmp(b.rel))
     });
-    if !words.is_empty() && cfg.must_read.topics > 0 {
+    // 未解決のページ（type・状態が宣言に合うもの）と、効く先のページ
+    let issues: Vec<(&'a Page, Vec<String>)> = match &cfg.must_read.open_issues {
+        Some(oi) if cfg.must_read.topics > 0 => {
+            let want = oi
+                .unresolved
+                .as_ref()
+                .map(|kv| (kv.key.as_str(), kv.value_string()));
+            bundle
+                .pages
+                .iter()
+                .map(|p| &**p)
+                .filter(|p| !(scoped && is_excluded(&p.rel)))
+                .filter(|p| p.frontmatter().okf_type().as_deref() == Some(oi.okf_type.as_str()))
+                .filter(|p| {
+                    want.as_ref().is_none_or(|(k, v)| {
+                        p.frontmatter().string(k).as_deref() == Some(v.as_str())
+                    })
+                })
+                .filter_map(|p| {
+                    let to: Vec<String> = p
+                        .frontmatter()
+                        .strings(&oi.link_key)
+                        .iter()
+                        .filter_map(|v| match resolve_path(&p.rel, v) {
+                            Some(PathTarget::Bundle(t)) => Some(t),
+                            _ => None,
+                        })
+                        .collect();
+                    (!to.is_empty()).then_some((p, to))
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let issue_stubs: Vec<PageHits<'a>> = issues
+        .iter()
+        .filter(|(p, _)| !pages.iter().any(|x| x.rel == p.rel))
+        .map(|(page, _)| PageHits {
+            rel: page.rel.as_str(),
+            page,
+            boosted: false,
+            share: 0.0,
+            hits: Vec::new(),
+            per_term: Vec::new(),
+            dates: None,
+            excluded: false,
+        })
+        .collect();
+    if (!words.is_empty() || !issues.is_empty()) && cfg.must_read.topics > 0 {
         // 付随するページは枠を使わない
         let reps = topics.iter().filter(|p| rep_of(p.rel).is_none());
         for p in reps.take(cfg.must_read.topics) {
@@ -514,6 +578,31 @@ pub fn search_ranges<'a>(
                 let mut rg = make_range(p, s.start, end, s, n_terms, score_mode);
                 rg.partial = end < s.end;
                 rg.kind = Kind::Must;
+                push_unique(&mut must, rg);
+            }
+            // 未解決のページのうち、このページ（か家族のページ）に効くもの。ページ全体を max_lines 行まで
+            for (ip, _) in issues.iter().filter(|(_, to)| {
+                to.iter()
+                    .any(|t| t == p.rel || rep_of(t).is_some_and(|r| r == p.rel))
+            }) {
+                let Some(ih) = pages.iter().chain(&issue_stubs).find(|x| x.rel == ip.rel) else {
+                    continue;
+                };
+                let o = ip.outline();
+                let (Some(first), Some(last)) = (o.sections.first(), o.sections.last()) else {
+                    continue;
+                };
+                let whole = crate::sections::Section {
+                    start: first.start,
+                    end: last.end,
+                    heading: first.heading,
+                };
+                let max = cfg.must_read.max_lines.max(1);
+                let end = whole.end.min(whole.start + max - 1);
+                let mut rg = make_range(ih, whole.start, end, &whole, n_terms, score_mode);
+                rg.partial = end < whole.end;
+                rg.kind = Kind::Must;
+                rg.open_issue = Some(p.rel);
                 push_unique(&mut must, rg);
             }
         }
@@ -790,5 +879,6 @@ fn make_range<'a>(
         boosted: p.boosted,
         topic: p.share,
         kind: Kind::Top,
+        open_issue: None,
     }
 }

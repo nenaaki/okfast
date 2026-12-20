@@ -158,6 +158,26 @@ pages = { type = "Term", category = ["用語", "別名"] }  # キーどうしは
 | `headings` | `[]` | 見出しにこの語のどれかを含む節を出す（正規化して部分一致） |
 | `max_lines` | `60` | 出す節の行数の上限（超えたら先頭から） |
 | `pages` | `[]` | `{ path = "<glob>", top = 3 }` の並び。当たったページのうち path に当たるものから、点の高い範囲を `top` 件出す。`exclude` に当たるページでもよい（決定の一覧などを既定の検索から除いたまま使える）。`window` を足すと、節の長さによらず当たった行の前後 `window` 行で切り出す。`window = 0` なら当たった行だけを 1 件ずつ出す（1 行 1 件の決定の一覧など。隣り合う行もつながない）。省くと `[search.sections]` の切り方 |
+| `open_issues` | なし | `{ type = "<type>", unresolved = { key = "<キー>", value = <値> }, link_key = "<キー>" }`。主題のページ（上位 `topics` 件）に効く未解決のページ（食い違いなど）を、語に当たらなくても出す。`type` がこの値で、`unresolved` のキーの値が `value`（文字列・真偽値・数。省けばその type のページはすべて）のページのうち、`link_key` の値（パスの欄。OKF 0.3 §6 の規則で解決する）が主題のページ（か `[families]` の家族のページ）を指すものを、ページの冒頭から `max_lines` 行まで出す。範囲には `未解決: <主題のページ> に効く`（JSON は `open_issue`）が付く |
+
+例（食い違いのページを `type: Contradiction`・`resolved: false`・`affects: [要件のページ]` で書くバンドル）:
+
+```toml
+[search.must_read]
+open_issues = { type = "Contradiction", unresolved = { key = "resolved", value = false }, link_key = "affects" }
+```
+
+### `[search.status]` — ページの状態（OKF 0.3 §5.4）
+
+`status` と `superseded_by` は仕様で決まったキーなので、宣言しなくても効きます。
+
+| キー | 既定値 | 意味 |
+|---|---|---|
+| `demote` | `0.5` | `status: deprecated` と、一覧（`draft`・`stable`・`deprecated`）にない値のページの、行の点と主題の度合い（`share`）に掛ける倍率（0〜1）。`1.0` なら下げない。`draft` は下げない |
+| `follow` | `true` | `deprecated` のページの範囲に、`superseded_by` をたどった置き換え先を添える。置き換え先がまた `deprecated` ならその先をたどる（`[search.timeline] chain_max` 段まで）。置き換え先の範囲は、結果にそのページの範囲があれば点のいちばん高いもの、なければページの冒頭 |
+
+- テキストでは範囲の注記に `status: deprecated`（一覧にない値ならその値）を付け、範囲の下に `→ 置き換え先（superseded_by）: パス:開始行-終了行［§見出し］` を出します。たどれなければ `→ 置き換え先をたどれない: 理由`（ページがない・輪になっている・置き換え先に superseded_by がない・段数の上限）
+- JSON では範囲に `status`（書かれた値。なければ `null`）と `superseded_by`（`chain`: たどったパス、`chain_end`: `latest`・`broken_link`・`cycle`・`no_link`・`max`、`latest`: `{rel, from, to, heading}`）が付きます
 
 ### `[search.timeline]` — 日付つきの行の時系列の一覧
 

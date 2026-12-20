@@ -237,6 +237,9 @@ pub struct SearchConfig {
     /// `search` で出す、日付つきの行の時系列の一覧。
     #[serde(default)]
     pub timeline: TimelineConfig,
+    /// ページの状態（OKF 0.3 §5.4 の `status`・`superseded_by`）の扱い。
+    #[serde(default)]
+    pub status: StatusConfig,
 }
 
 impl Default for SearchConfig {
@@ -250,6 +253,7 @@ impl Default for SearchConfig {
             recent: RecentConfig::default(),
             must_read: MustReadConfig::default(),
             timeline: TimelineConfig::default(),
+            status: StatusConfig::default(),
         }
     }
 }
@@ -376,6 +380,68 @@ pub struct MustReadConfig {
     /// 決まったページで、当たった範囲の上位を必ず出す。
     #[serde(default)]
     pub pages: Vec<MustReadPage>,
+    /// 主題のページに効く未解決のページ（食い違いなど）を必ず出す。
+    #[serde(default)]
+    pub open_issues: Option<OpenIssues>,
+}
+
+/// 主題のページに効く未解決のページの宣言（type・状態・主題のページを指すキーはバンドルが決める）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenIssues {
+    /// ページの `type`。
+    #[serde(rename = "type")]
+    pub okf_type: String,
+    /// 未解決を表す frontmatter のキーと値（省略すれば、その type のページはすべて未解決）。
+    #[serde(default)]
+    pub unresolved: Option<KeyValue>,
+    /// 効く先のページを指すキー（パスの欄。OKF 0.3 §6 の規則で解決する）。
+    pub link_key: String,
+}
+
+/// frontmatter のキーと値。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyValue {
+    /// キー。
+    pub key: String,
+    /// 値（文字列・真偽値・数）。frontmatter の値と文字列にして比べる。
+    pub value: toml::Value,
+}
+
+impl KeyValue {
+    /// 値を文字列にしたもの。
+    pub fn value_string(&self) -> String {
+        match &self.value {
+            toml::Value::String(s) => s.clone(),
+            v => v.to_string(),
+        }
+    }
+}
+
+/// ページの状態（OKF 0.3 §5.4）の扱い。キーの名前は仕様で決まっているので、宣言しなくても効く。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusConfig {
+    /// `status: deprecated` と一覧にない値のページの点（と主題の度合い）に掛ける倍率（0〜1。1 で無効）。
+    #[serde(default = "default_demote")]
+    pub demote: f64,
+    /// `deprecated` のページの範囲に、`superseded_by` をたどった置き換え先を添える。
+    #[serde(default = "default_true")]
+    pub follow: bool,
+}
+
+impl Default for StatusConfig {
+    fn default() -> Self {
+        StatusConfig {
+            demote: default_demote(),
+            follow: true,
+        }
+    }
+}
+
+fn default_demote() -> f64 {
+    0.5
 }
 
 impl Default for MustReadConfig {
@@ -385,6 +451,7 @@ impl Default for MustReadConfig {
             headings: Vec::new(),
             max_lines: default_must_max_lines(),
             pages: Vec::new(),
+            open_issues: None,
         }
     }
 }
@@ -555,6 +622,12 @@ impl Config {
             return Err(err(
                 "[search.timeline] chain_max は 1 以上（変更先をたどる段数の上限）".into(),
             ));
+        }
+        if !(0.0..=1.0).contains(&c.search.status.demote) {
+            return Err(err(format!(
+                "[search.status] demote は 0〜1（今 {}）",
+                c.search.status.demote
+            )));
         }
         if !(0.0..=1.0).contains(&c.drift.min_score) {
             return Err(err(format!(

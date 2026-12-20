@@ -8,6 +8,7 @@ use crate::error::Result;
 use crate::families::Families;
 use crate::ranges::{self, Kind, RangeOptions};
 use crate::search::{self, Options, Query, Term};
+use crate::status::{Replacement, Status};
 use crate::timeline;
 use std::io::Write;
 
@@ -822,8 +823,13 @@ fn search_ranges(
     let bodies = choose_bodies(&r.ranges, o.body, o.body_lines);
     let tl_max = o.timeline.unwrap_or(cfg.timeline.max);
     let tl = timeline::timeline(&r, cx.bundle, cfg, tl_max);
+    let follows: Vec<Option<Follow<'_>>> = r
+        .ranges
+        .iter()
+        .map(|rg| follow_of(rg, &r, cx.bundle, cfg))
+        .collect();
     if o.json {
-        print_ranges_json(&q, &r, cfg, dict, &o.paths, (&bodies, &tl), out);
+        print_ranges_json(&q, &r, cfg, dict, &o.paths, (&bodies, &tl, &follows), out);
         return Ok(code);
     }
 
@@ -945,6 +951,9 @@ fn search_ranges(
         let _ = writeln!(out, "{title}");
         for (i, rg) in items {
             print_range(rg, cfg, bodies[i], out);
+            if let Some(f) = &follows[i] {
+                let _ = writeln!(out, "  {}", f.describe());
+            }
         }
     }
     if !tl.is_empty() {
@@ -1113,6 +1122,13 @@ fn range_notes(rg: &ranges::Range<'_>, cfg: &crate::config::SearchConfig) -> Vec
     if rg.partial {
         notes.push(format!("節 {}-{} の一部", rg.section.0, rg.section.1));
     }
+    if let Some(t) = rg.open_issue {
+        notes.push(format!("未解決: {t} に効く"));
+    }
+    let st = Status::of(rg.page);
+    if st.is_not_current() {
+        notes.push(format!("status: {}", st.raw().unwrap_or_default()));
+    }
     match page_stale(rg.page) {
         Some(crate::stale::State::Stale(_)) => notes.push(format!(
             "stale_after 切れ（{}）",
@@ -1125,6 +1141,93 @@ fn range_notes(rg: &ranges::Range<'_>, cfg: &crate::config::SearchConfig) -> Vec
         _ => {}
     }
     notes
+}
+
+/// `deprecated` のページの範囲に添える置き換え先（OKF 0.3 §5.4 の `superseded_by` をたどったもの）。
+struct Follow<'a> {
+    rep: Replacement<'a>,
+    /// 現在の置き換え先の範囲（相対パス, 最初の行, 最後の行, 見出し）。結果にそのページの範囲があれば
+    /// 点のいちばん高いもの、なければページの最初の節。
+    latest: Option<(&'a str, usize, usize, Option<&'a str>)>,
+}
+
+impl Follow<'_> {
+    /// テキストの出力の 1 行。
+    fn describe(&self) -> String {
+        let mut via: Vec<&str> = self.rep.chain.iter().map(|t| t.rel()).collect();
+        if let Some((rel, from, to, heading)) = self.latest {
+            via.pop();
+            let mut s = String::from("→ 置き換え先（superseded_by）: ");
+            for v in &via {
+                s.push_str(v);
+                s.push_str(" → ");
+            }
+            s.push_str(&format!("{rel}:{from}-{to}"));
+            if let Some(h) = heading {
+                s.push_str(&format!("［§{h}］"));
+            }
+            return s;
+        }
+        let why = match self.rep.end {
+            timeline::ChainEnd::BrokenLink => {
+                format!("置き換え先のページがない（{}）", via.last().unwrap_or(&""))
+            }
+            timeline::ChainEnd::Cycle => "置き換え先が輪になっている".to_string(),
+            timeline::ChainEnd::Max => format!("{} 段たどっても deprecated が続く", via.len()),
+            _ => format!(
+                "置き換え先 {} に superseded_by がない",
+                via.last().unwrap_or(&"")
+            ),
+        };
+        format!("→ 置き換え先をたどれない: {why}")
+    }
+}
+
+/// 範囲のページが `deprecated` で `superseded_by` があれば、置き換え先をたどる（`[search.status] follow`）。
+fn follow_of<'a>(
+    rg: &ranges::Range<'a>,
+    r: &ranges::RangeResult<'a>,
+    bundle: &'a Bundle,
+    cfg: &crate::config::SearchConfig,
+) -> Option<Follow<'a>> {
+    if !cfg.status.follow {
+        return None;
+    }
+    let rep = crate::status::replacement(bundle, rg.page, cfg.timeline.chain_max)?;
+    let latest = rep.latest().map(|page| {
+        let best = r
+            .ranges
+            .iter()
+            .chain(&r.rest)
+            .filter(|x| x.rel == page.rel)
+            .max_by(|a, b| a.score.total_cmp(&b.score).then(b.from.cmp(&a.from)));
+        match best {
+            Some(x) => (page.rel.as_str(), x.from, x.to, x.heading),
+            None => {
+                // ページの冒頭: 最初の節から、見出しだけでない節の終わりまで（max_lines 行まで）
+                let o = page.outline();
+                let first = page.body_line();
+                match o.sections.first() {
+                    Some(s) => {
+                        let end = o
+                            .sections
+                            .iter()
+                            .find(|x| x.len() > 1 || x.heading.is_none())
+                            .map_or(s.end, |x| x.end);
+                        let end = end.min(s.start + cfg.sections.max_lines.max(1) - 1);
+                        (
+                            page.rel.as_str(),
+                            first + s.start,
+                            first + end,
+                            s.heading.map(|h| o.headings[h].text.as_str()),
+                        )
+                    }
+                    None => (page.rel.as_str(), first, first, None),
+                }
+            }
+        }
+    });
+    Some(Follow { rep, latest })
 }
 
 /// ページの `stale_after`（OKF 0.3 §5.5）の今の状態。切れたか書式の誤り（新しいものとして扱わない）なら返す。
@@ -1198,7 +1301,7 @@ fn print_ranges_json(
     cfg: &crate::config::SearchConfig,
     dict: &Dictionary,
     paths: &[String],
-    (bodies, tl): (&[BodyChoice], &[timeline::Entry<'_>]),
+    (bodies, tl, follows): (&[BodyChoice], &[timeline::Entry<'_>], &[Option<Follow<'_>>]),
     out: &mut impl Write,
 ) {
     use serde::Serialize;
@@ -1258,6 +1361,19 @@ fn print_ranges_json(
         family: Option<&'a str>,
     }
     #[derive(Serialize)]
+    struct JFollow<'a> {
+        chain: Vec<&'a str>,
+        chain_end: &'static str,
+        latest: Option<JSpan<'a>>,
+    }
+    #[derive(Serialize)]
+    struct JSpan<'a> {
+        rel: &'a str,
+        from: usize,
+        to: usize,
+        heading: Option<&'a str>,
+    }
+    #[derive(Serialize)]
     struct JTerm<'a> {
         term: &'a str,
         added: &'a [String],
@@ -1289,6 +1405,9 @@ fn print_ranges_json(
         must: bool,
         recent: bool,
         stale: bool,
+        status: Option<String>,
+        superseded_by: Option<JFollow<'a>>,
+        open_issue: Option<&'a str>,
         hits: Vec<JHit<'a>>,
         body: Option<Vec<JLine<'a>>>,
         body_over_limit: bool,
@@ -1336,7 +1455,8 @@ fn print_ranges_json(
         .ranges
         .iter()
         .zip(bodies)
-        .map(|(x, &b)| JRange {
+        .zip(follows)
+        .map(|((x, &b), f)| JRange {
             rel: x.rel,
             from: x.from,
             to: x.to,
@@ -1358,6 +1478,18 @@ fn print_ranges_json(
             must: x.kind == Kind::Must,
             recent: x.kind == Kind::Recent,
             stale: page_stale(x.page).is_some(),
+            status: Status::of(x.page).raw().map(str::to_string),
+            superseded_by: f.as_ref().map(|f| JFollow {
+                chain: f.rep.chain.iter().map(|t| t.rel()).collect(),
+                chain_end: f.rep.end.as_str(),
+                latest: f.latest.map(|(rel, from, to, heading)| JSpan {
+                    rel,
+                    from,
+                    to,
+                    heading,
+                }),
+            }),
+            open_issue: x.open_issue,
             hits: x
                 .hits
                 .iter()
