@@ -8,7 +8,7 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-/// OKF 0.2 バンドルを高速に扱うツール。
+/// OKF 0.3 バンドルを高速に扱うツール。
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Cli {

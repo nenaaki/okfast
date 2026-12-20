@@ -266,26 +266,68 @@ pub fn strip_notes(s: &str, openers: &[String]) -> String {
     out.trim().to_string()
 }
 
-/// セル中のリンク `[text](target)` の行き先を、バンドル root からの相対パスで返す。
-///
-/// `/` で始まる行き先はバンドル root から、それ以外は `page`（リンクを含むページ）のディレクトリから解決する
-/// （OKF 0.2 §6.1）。`#以降` は除き、`%XX` は戻す。外部 URL は除く。
+/// セル中のリンク `[text](target)` の行き先のうち、バンドルの中を指すものを、root からの相対パスで返す
+/// （解決は [`resolve_path`]）。
 pub fn link_targets(s: &str, page: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = s;
     while let Some(i) = rest.find("](") {
         let after = &rest[i + 2..];
         let Some(j) = after.find(')') else { break };
-        let target = after[..j].trim();
-        let target = target.split('#').next().unwrap_or("");
-        if !target.is_empty() && !target.contains("://") && !target.starts_with("mailto:") {
-            if let Some(t) = resolve(page, &percent_decode(target)) {
-                out.push(t);
-            }
+        // `[x](<a b.md>)` と `[x](a.md "題")` の形
+        let raw = after[..j].trim();
+        let target = match raw.strip_prefix('<') {
+            Some(r) => r.split('>').next().unwrap_or(""),
+            None => raw.split_whitespace().next().unwrap_or(""),
+        };
+        if let Some(PathTarget::Bundle(t)) = resolve_path(page, target) {
+            out.push(t);
         }
         rest = &after[j + 1..];
     }
     out
+}
+
+/// リンクの行き先やパスの欄（OKF 0.3 §6.2）の値を解決した結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathTarget {
+    /// バンドルの中のファイル（root からの相対パス。区切り `/`、`#` と `?` 以降は除き、`%XX` は戻したもの）。
+    Bundle(String),
+    /// バンドルの外（URI スキームのある値か、root の外に出るパス）。ローカルのファイルとしては読まない。
+    External(String),
+}
+
+/// リンクの行き先やパスの欄の値を、OKF 0.3 §6 の規則で解決する。
+///
+/// 1. URI スキーム（`https:` など）のある値は外部
+/// 2. `/` で始まる値はバンドルの root から
+/// 3. それ以外は `page`（値を含むファイルの root からの相対パス）のディレクトリから
+///
+/// root の外に出るものは外部。空の値（`#` だけのものを含む）は `None`。v0.2 の互換の解決（ルートからも試す）はしない。
+pub fn resolve_path(page: &str, value: &str) -> Option<PathTarget> {
+    let v = value.trim();
+    if has_scheme(v) {
+        return Some(PathTarget::External(v.to_string()));
+    }
+    let path = v.split(['#', '?']).next().unwrap_or("");
+    if path.is_empty() {
+        return None;
+    }
+    Some(match resolve(page, &percent_decode(path)) {
+        Some(t) => PathTarget::Bundle(t),
+        None => PathTarget::External(v.to_string()),
+    })
+}
+
+/// URI スキーム（RFC 3986 §3.1: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`）で始まるか。
+fn has_scheme(v: &str) -> bool {
+    let Some(colon) = v.find(':') else {
+        return false;
+    };
+    let s = &v.as_bytes()[..colon];
+    s.first().is_some_and(u8::is_ascii_alphabetic)
+        && s.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
 }
 
 fn resolve(page: &str, target: &str) -> Option<String> {
@@ -383,6 +425,41 @@ mod tests {
             vec!["g/用.md"]
         );
         assert!(link_targets("[x](../../out.md)", "p.md").is_empty());
+        assert_eq!(
+            link_targets(
+                "[x](<a b.md>) [y](c.md \"題\") [z](mailto:a@b) [w](urn:x)",
+                "p.md"
+            ),
+            vec!["a b.md", "c.md"]
+        );
+    }
+
+    #[test]
+    fn path_fields() {
+        use PathTarget::*;
+        let r = resolve_path;
+        // §6: `/` で始まれば root から、それ以外はファイルのディレクトリから（v0.2 の互換の解決はしない）
+        assert_eq!(r("m/a.md", "/m/gm.md"), Some(Bundle("m/gm.md".into())));
+        assert_eq!(r("m/a.md", "gm.md"), Some(Bundle("m/gm.md".into())));
+        assert_eq!(r("m/a.md", "../t/x.md#h"), Some(Bundle("t/x.md".into())));
+        assert_eq!(
+            r("a.md", "my%20concept.md"),
+            Some(Bundle("my concept.md".into()))
+        );
+        assert_eq!(
+            r("a.md", "https://example.com/x"),
+            Some(External("https://example.com/x".into()))
+        );
+        assert_eq!(
+            r("a.md", "bigquery:proj.ds.t"),
+            Some(External("bigquery:proj.ds.t".into()))
+        );
+        // root の外は外部
+        assert_eq!(r("a.md", "../x.md"), Some(External("../x.md".into())));
+        assert_eq!(r("a.md", ""), None);
+        assert_eq!(r("a.md", "#top"), None);
+        // 大文字と小文字は区別する
+        assert_eq!(r("a.md", "B.md"), Some(Bundle("B.md".into())));
     }
 
     #[test]

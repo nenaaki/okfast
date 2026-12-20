@@ -129,6 +129,7 @@ pub fn check(bundle: &Bundle, config: &Config, config_path: Option<&Path>) -> Re
         ),
     }
     head.info(format!("バンドル: {} ページ", bundle.pages.len()));
+    check_bundle(bundle, &mut head)?;
     if config.aliases.table.is_empty() && config.aliases.frontmatter.is_empty() {
         head.warn("同義語の取り出し元（[[aliases.table]] か [[aliases.frontmatter]]）がない。言い換えはしない");
     }
@@ -141,6 +142,55 @@ pub fn check(bundle: &Bundle, config: &Config, config_path: Option<&Path>) -> Re
     check_search_ranges(bundle, config, &mut report)?;
     check_stale(config, &mut report);
     Ok(report)
+}
+
+/// バンドルの版（OKF 0.3 §8.1）と、概念として読まない `.md`（§3.2）。
+fn check_bundle(bundle: &Bundle, head: &mut SectionBuilder) -> Result<()> {
+    let meta = crate::bundle::read_meta(&bundle.root)?;
+    match (&meta.error, &meta.okf_version) {
+        (Some(e), _) => head.content(format!("index.md の frontmatter が読めない: {e}")),
+        (None, Some(v)) if v == crate::OKF_VERSION => head.info(format!("okf_version: {v}")),
+        (None, Some(v)) => head.content(format!(
+            "okf_version: {v}（okfast は OKF {} として読む。v0.2 以前の読み方の互換はない）",
+            crate::OKF_VERSION
+        )),
+        (None, None) => head.info(format!(
+            "okf_version の宣言がない（index.md の frontmatter）。OKF {} として読む",
+            crate::OKF_VERSION
+        )),
+    }
+    let mut no_fm = Vec::new();
+    let mut no_type = Vec::new();
+    let mut broken = Vec::new();
+    for p in &bundle.skipped {
+        match p.frontmatter_error() {
+            Some(e) => broken.push(format!("{}（{e}）", p.rel)),
+            None if p.frontmatter().is_present() => no_type.push(p.rel.as_str()),
+            None => no_fm.push(p.rel.as_str()),
+        }
+    }
+    if !no_type.is_empty() {
+        head.content(format!(
+            "type のない .md は概念ではないので読まない（OKF 0.3 §3.2）: {} 件。{}",
+            no_type.len(),
+            list(&no_type)
+        ));
+    }
+    if !no_fm.is_empty() {
+        head.content(format!(
+            "frontmatter のない .md は概念ではないので読まない（OKF 0.3 §3.2）: {} 件。{}",
+            no_fm.len(),
+            list(&no_fm)
+        ));
+    }
+    if !broken.is_empty() {
+        head.content(format!(
+            "frontmatter が YAML のマッピングとして読めないので読まない .md: {} 件。{}",
+            broken.len(),
+            list(&broken)
+        ));
+    }
+    Ok(())
 }
 
 fn check_tables(

@@ -143,6 +143,15 @@ fn daemon_matches_local_and_sees_changes() {
     std::fs::remove_file(&page).unwrap();
     assert_eq!(env.okfast(&["grep", "zqy"]).status.code(), Some(1));
 
+    // type のない .md は概念ではないので読まない。type を足せば読み、消せばまた読まない（OKF 0.3 §3.2）
+    std::fs::write(&page, "---\ntitle: x\n---\nzqv\n").unwrap();
+    assert_eq!(env.okfast(&["grep", "zqv"]).status.code(), Some(1));
+    std::fs::write(&page, "---\ntype: Note\n---\nzqv\n").unwrap();
+    assert!(env.okfast(&["grep", "zqv"]).status.success());
+    std::fs::write(&page, "zqv\n").unwrap();
+    assert_eq!(env.okfast(&["grep", "zqv"]).status.code(), Some(1));
+    std::fs::remove_file(&page).unwrap();
+
     // ディレクトリの追加と名前の変更
     let dir = env.root.join("newdir");
     std::fs::create_dir(&dir).unwrap();

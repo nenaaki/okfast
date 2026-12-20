@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// OKF 0.2 §3.1 の予約名（概念ではない）。
+/// OKF 0.3 §3.1 の予約名（概念ではない）。
 pub const RESERVED: [&str; 2] = ["index.md", "log.md"];
 
 /// 1 つの概念ページ。frontmatter は初めて参照したときに解析する。
@@ -24,6 +24,8 @@ pub struct Page {
     body_start: usize,
     body_line: usize,
     parsed: OnceLock<(Frontmatter, Option<String>)>,
+    /// 概念か（キャッシュから取ったときは、frontmatter を解析せずに入れておく）。
+    concept: OnceLock<bool>,
     index: OnceLock<TextIndex>,
     outline: OnceLock<Outline>,
     /// 行の日付（日付の取り方の鍵, 各行の日付）。取り方が変わったら作り直す。
@@ -106,6 +108,13 @@ impl Page {
         self.parsed().1.as_deref()
     }
 
+    /// OKF 0.3 §3.2 の概念か。frontmatter が YAML のマッピングとして読め、空でない `type` を持つ。
+    pub fn is_concept(&self) -> bool {
+        *self.concept.get_or_init(|| {
+            self.frontmatter_error().is_none() && self.frontmatter().okf_type().is_some()
+        })
+    }
+
     /// 題名（frontmatter の `title`、なければファイル名）。
     pub fn title(&self) -> String {
         self.frontmatter().string("title").unwrap_or_else(|| {
@@ -114,7 +123,8 @@ impl Page {
         })
     }
 
-    fn new(rel: String, stamp: Stamp, text: String) -> Self {
+    /// `concept` は、キャッシュに覚えてあった概念の判定（なければ初めて参照したときに判定する）。
+    fn new(rel: String, stamp: Stamp, text: String, concept: Option<bool>) -> Self {
         let (yaml, body_start, body_line) = match frontmatter::split(&text) {
             Some((y, body_start, body_line)) => {
                 let s = y.as_ptr() as usize - text.as_ptr() as usize;
@@ -130,6 +140,7 @@ impl Page {
             body_start,
             body_line,
             parsed: OnceLock::new(),
+            concept: concept.map(OnceLock::from).unwrap_or_default(),
             index: OnceLock::new(),
             outline: OnceLock::new(),
             dates: Mutex::new(None),
@@ -173,6 +184,23 @@ pub struct Bundle {
     pub root: PathBuf,
     /// 概念ページ（相対パス順）。
     pub pages: Vec<Arc<Page>>,
+    /// 概念でない `.md`（frontmatter か `type` がない、または frontmatter が読めない。OKF 0.3 §3.2）。
+    /// 検索の対象にはしない。`config check` が警告に使う（相対パス順）。
+    pub skipped: Vec<Arc<Page>>,
+}
+
+/// 読んだファイルを、概念のページとそれ以外に分ける（どちらも相対パス順のまま）。
+fn partition(all: Vec<Arc<Page>>) -> (Vec<Arc<Page>>, Vec<Arc<Page>>) {
+    all.into_iter().partition(|p| p.is_concept())
+}
+
+/// 相対パス順の 2 つの並びから `rel` を探す。
+fn find_in<'a>(lists: [&'a [Arc<Page>]; 2], rel: &str) -> Option<&'a Arc<Page>> {
+    lists.into_iter().find_map(|l| {
+        l.binary_search_by(|p| p.rel.as_str().cmp(rel))
+            .ok()
+            .map(|i| &l[i])
+    })
 }
 
 impl Bundle {
@@ -181,7 +209,8 @@ impl Bundle {
         Self::load_with(root, &CacheMode::Off).map(|(b, _)| b)
     }
 
-    /// `root` 以下の `.md`（予約名と `.` で始まる名前を除く）を読み込む。
+    /// `root` 以下の `.md`（予約名と `.` で始まる名前を除く）を読み込み、概念のページ（OKF 0.3 §3.2）と
+    /// それ以外に分ける。root の外を指すシンボリックリンクは読まない（§3.2）。
     pub fn load_with(root: &Path, mode: &CacheMode) -> Result<(Self, LoadStats)> {
         let mut files = Vec::new();
         walk(root, root, &mut files)?;
@@ -200,14 +229,13 @@ impl Bundle {
         };
 
         // キャッシュに同じサイズ・更新日時のものがあれば使い、なければ読む
-        let slots: Vec<(String, PathBuf, Stamp, Option<String>)> = files
+        let slots: Vec<(String, PathBuf, Stamp, Option<cache::Entry>)> = files
             .into_iter()
             .map(|(rel, path, stamp)| {
                 let hit = cached
                     .as_mut()
                     .and_then(|m| m.remove(&rel))
-                    .filter(|e| stamp.is_cacheable() && e.stamp == stamp)
-                    .map(|e| e.text);
+                    .filter(|e| stamp.is_cacheable() && e.stamp == stamp);
                 (rel, path, stamp, hit)
             })
             .collect();
@@ -215,23 +243,28 @@ impl Bundle {
         stats.cached = slots.iter().filter(|s| s.3.is_some()).count();
         stats.read = slots.len() - stats.cached;
 
-        let pages = slots
+        let all = slots
             .into_par_iter()
             .map(|(rel, path, stamp, hit)| {
-                let text = match hit {
-                    Some(t) => t,
-                    None => read_text(&path)?,
+                let page = match hit {
+                    Some(e) => Page::new(rel, stamp, e.text, Some(e.concept)),
+                    None => {
+                        let page = Page::new(rel, stamp, read_text(&path)?, None);
+                        // 概念かの判定で frontmatter を読む。読んだ結果は後の検索で使い回す
+                        page.is_concept();
+                        page
+                    }
                 };
-                Ok(Arc::new(Page::new(rel, stamp, text)))
+                Ok(Arc::new(page))
             })
             .collect::<Result<Vec<_>>>()?;
 
         if let Some(cf) = &cache_file {
             if stats.read > 0 || stats.removed > 0 || !had_cache {
-                let entries = pages
+                let entries = all
                     .iter()
                     .filter(|p| p.stamp.is_cacheable())
-                    .map(|p| (p.rel.as_str(), p.stamp, p.text.as_str()))
+                    .map(|p| (p.rel.as_str(), p.stamp, p.text.as_str(), p.is_concept()))
                     .collect::<Vec<_>>();
                 match cache::write(cf, entries.into_iter()) {
                     Ok(()) => stats.cache_written = true,
@@ -240,10 +273,12 @@ impl Bundle {
             }
         }
 
+        let (pages, skipped) = partition(all);
         Ok((
             Bundle {
                 root: root.to_path_buf(),
                 pages,
+                skipped,
             },
             stats,
         ))
@@ -271,28 +306,30 @@ impl Bundle {
         let slots: Vec<_> = files
             .into_iter()
             .map(|(rel, path, stamp)| {
-                let keep = self
-                    .pages
-                    .binary_search_by(|p| p.rel.as_str().cmp(&rel))
-                    .ok()
-                    .map(|i| &self.pages[i])
+                let keep = find_in([&self.pages, &self.skipped], &rel)
                     .filter(|p| stamp.is_cacheable() && p.stamp == stamp)
                     .cloned();
                 (rel, path, stamp, keep)
             })
             .collect();
         let reread = slots.iter().filter(|s| s.3.is_none()).count();
-        let pages = slots
+        let all = slots
             .into_par_iter()
             .map(|(rel, path, stamp, keep)| match keep {
                 Some(p) => Ok(p),
-                None => Ok(Arc::new(Page::new(rel, stamp, read_text(&path)?))),
+                None => {
+                    let page = Page::new(rel, stamp, read_text(&path)?, None);
+                    page.is_concept();
+                    Ok(Arc::new(page))
+                }
             })
             .collect::<Result<Vec<_>>>()?;
+        let (pages, skipped) = partition(all);
         Ok((
             Bundle {
                 root: self.root.clone(),
                 pages,
+                skipped,
             },
             reread,
         ))
@@ -302,36 +339,90 @@ impl Bundle {
     /// ページにならないパス（[`is_page_path`] が偽）は無視する。
     pub fn update(&self, rels: &[String]) -> Result<Bundle> {
         let mut pages = self.pages.clone();
+        let mut skipped = self.skipped.clone();
+        let canon_root = self.root.canonicalize().ok();
         for rel in rels {
             if !is_page_path(rel) {
                 continue;
             }
+            // 概念かどうかは書き換えで変わりうるので、両方から除いてから入れ直す
+            for list in [&mut pages, &mut skipped] {
+                if let Ok(i) = list.binary_search_by(|p| p.rel.as_str().cmp(rel)) {
+                    list.remove(i);
+                }
+            }
             let path = self.root.join(rel);
-            let found = pages.binary_search_by(|p| p.rel.as_str().cmp(rel));
-            match std::fs::metadata(&path) {
-                Ok(m) if m.is_file() => {
-                    let page = Arc::new(Page::new(
+            let is_link =
+                std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
+            if is_link && !inside(canon_root.as_deref(), &path) {
+                continue;
+            }
+            if let Ok(m) = std::fs::metadata(&path) {
+                if m.is_file() {
+                    let page = Page::new(
                         rel.clone(),
                         Stamp::from_metadata(&m),
                         read_text(&path)?,
-                    ));
-                    match found {
-                        Ok(i) => pages[i] = page,
-                        Err(i) => pages.insert(i, page),
-                    }
-                }
-                _ => {
-                    if let Ok(i) = found {
-                        pages.remove(i);
-                    }
+                        None,
+                    );
+                    let list = if page.is_concept() {
+                        &mut pages
+                    } else {
+                        &mut skipped
+                    };
+                    let i = list
+                        .binary_search_by(|p| p.rel.as_str().cmp(rel))
+                        .unwrap_or_else(|i| i);
+                    list.insert(i, Arc::new(page));
                 }
             }
         }
         Ok(Bundle {
             root: self.root.clone(),
             pages,
+            skipped,
         })
     }
+}
+
+/// バンドルの root の `index.md` の frontmatter（OKF 0.3 §8.1）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BundleMeta {
+    /// バンドルが使う OKF の版（`okf_version`）。
+    pub okf_version: Option<String>,
+    /// バンドルの表示名。
+    pub title: Option<String>,
+    /// バンドルの範囲と使いどころの一文。
+    pub description: Option<String>,
+    /// 中身のライセンス（SPDX の式か、バンドルの中のファイルへのパス）。
+    pub license: Option<String>,
+    /// frontmatter を読めなかったときの理由。
+    pub error: Option<String>,
+}
+
+/// root の `index.md` の frontmatter を読む。`index.md` や frontmatter がなければ空の値を返す。
+pub fn read_meta(root: &Path) -> Result<BundleMeta> {
+    let path = root.join(RESERVED[0]);
+    if !path.is_file() {
+        return Ok(BundleMeta::default());
+    }
+    let text = read_text(&path)?;
+    let Some((yaml, _, _)) = frontmatter::split(&text) else {
+        return Ok(BundleMeta::default());
+    };
+    Ok(match Frontmatter::parse(yaml) {
+        Ok(fm) => BundleMeta {
+            okf_version: fm.string("okf_version"),
+            title: fm.string("title"),
+            description: fm.string("description"),
+            license: fm.string("license"),
+            error: None,
+        },
+        Err(e) => BundleMeta {
+            error: Some(e),
+            ..BundleMeta::default()
+        },
+    })
 }
 
 /// 相対パス（区切り `/`）がページになる名前か。`.` で始まる要素を含まず、`.md` で終わり、予約名でない。
@@ -354,7 +445,25 @@ fn read_text(path: &Path) -> Result<String> {
     })
 }
 
+/// シンボリックリンク `path` の行き先が、root（正規化したもの）の中にあるか。root を正規化できなければ偽。
+fn inside(canon_root: Option<&Path>, path: &Path) -> bool {
+    match (canon_root, path.canonicalize()) {
+        (Some(r), Ok(t)) => t.starts_with(r),
+        _ => false,
+    }
+}
+
 fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf, Stamp)>) -> Result<()> {
+    let canon_root = root.canonicalize().ok();
+    walk_in(root, canon_root.as_deref(), dir, out)
+}
+
+fn walk_in(
+    root: &Path,
+    canon_root: Option<&Path>,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf, Stamp)>,
+) -> Result<()> {
     let io = |path: &Path| {
         let path = path.to_path_buf();
         move |e| Error::Io { path, source: e }
@@ -369,8 +478,12 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf, Stamp)>) -> Res
         let path = entry.path();
         let ft = entry.file_type().map_err(io(&path))?;
         if ft.is_dir() {
-            walk(root, &path, out)?;
+            walk_in(root, canon_root, &path, out)?;
         } else if name.ends_with(".md") && !RESERVED.contains(&name.as_ref()) {
+            // §3.2: root の外へ出るシンボリックリンクはたどらない（ディレクトリのリンクはもともとたどらない）
+            if ft.is_symlink() && !inside(canon_root, &path) {
+                continue;
+            }
             // Windows ではディレクトリの列挙で得た情報を返すので、ファイルを開かない
             let stamp = entry
                 .metadata()

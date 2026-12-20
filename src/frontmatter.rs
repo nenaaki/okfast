@@ -1,7 +1,9 @@
 //! YAML frontmatter の切り出しと参照。
 //!
-//! OKF 0.2 §4.1: 必須は `type` だけで、未知のキーは拒否してはならない。
+//! OKF 0.3 §4.1: 必須は `type` だけで、未知のキーは拒否してはならない。
 //! okfast は frontmatter を型を決めない YAML の値のまま保持し、任意のキーを参照できるようにする。
+//! YAML は 1.2 の core schema で読む（§4。`yes`・`on` は文字列のまま）。
+//! null・空文字・空リストは、キーがないのと同じに扱う（§11.2）。
 
 use yaml_rust2::{Yaml, YamlLoader};
 
@@ -22,19 +24,23 @@ impl Frontmatter {
         }
     }
 
-    /// キーの値（そのまま）。
+    /// キーの値（そのまま）。null・空文字・空リストは `None`（OKF 0.3 §11.2）。
     pub fn get(&self, key: &str) -> Option<&Yaml> {
         match &self.root {
-            Some(Yaml::Hash(h)) => h.get(&Yaml::String(key.to_string())),
+            Some(Yaml::Hash(h)) => h
+                .get(&Yaml::String(key.to_string()))
+                .filter(|v| !is_empty(v)),
             _ => None,
         }
     }
 
-    /// 入れ子のキーの値（`["generated", "at"]` なら `generated.at`）。
+    /// 入れ子のキーの値（`["generated", "at"]` なら `generated.at`）。空の値は `None`。
     pub fn get_path(&self, keys: &[&str]) -> Option<&Yaml> {
         let (first, rest) = keys.split_first()?;
         rest.iter().try_fold(self.get(first)?, |v, k| match v {
-            Yaml::Hash(h) => h.get(&Yaml::String((*k).to_string())),
+            Yaml::Hash(h) => h
+                .get(&Yaml::String((*k).to_string()))
+                .filter(|v| !is_empty(v)),
             _ => None,
         })
     }
@@ -77,6 +83,16 @@ impl Frontmatter {
     /// frontmatter を持つか。
     pub fn is_present(&self) -> bool {
         self.root.is_some()
+    }
+}
+
+/// OKF 0.3 §11.2 で「キーがない」と同じに扱う値（null・空文字・空リスト）。
+fn is_empty(v: &Yaml) -> bool {
+    match v {
+        Yaml::Null => true,
+        Yaml::String(s) => s.is_empty(),
+        Yaml::Array(a) => a.is_empty(),
+        _ => false,
     }
 }
 
@@ -133,6 +149,42 @@ mod tests {
         assert_eq!(fm.strings("tags"), vec!["a", "b"]);
         assert_eq!(fm.string("credibility").as_deref(), Some("B"));
         assert!(fm.get("generated").is_some());
+    }
+
+    #[test]
+    fn empty_values_are_absent() {
+        let fm = Frontmatter::parse(
+            "type: ''\ntitle: ~\ntags: []\ndescription:\ngenerated: { at: '' }\nx: 0\n",
+        )
+        .unwrap();
+        assert_eq!(fm.okf_type(), None);
+        assert_eq!(fm.string("title"), None);
+        assert!(fm.strings("tags").is_empty());
+        assert_eq!(fm.string("description"), None);
+        assert!(fm.get_path(&["generated", "at"]).is_none());
+        assert_eq!(fm.string("x").as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn scalar_list_field_is_one_item() {
+        // §11.2: リストの欄のスカラーは 1 件。カンマで分けない
+        let fm = Frontmatter::parse("tags: a, b\n").unwrap();
+        assert_eq!(fm.strings("tags"), vec!["a, b"]);
+    }
+
+    #[test]
+    fn yaml_core_schema() {
+        // §4: YAML 1.2 の core schema。1.1 の真偽値（yes・on）や時刻の型は文字列のまま
+        let fm = Frontmatter::parse(
+            "a: yes\nb: on\nc: true\nd: 2026-06-30\ne: 2026-06-30T14:00:00Z\nf: 0.3\n",
+        )
+        .unwrap();
+        assert_eq!(fm.get("a"), Some(&Yaml::String("yes".into())));
+        assert_eq!(fm.get("b"), Some(&Yaml::String("on".into())));
+        assert_eq!(fm.get("c"), Some(&Yaml::Boolean(true)));
+        assert_eq!(fm.string("d").as_deref(), Some("2026-06-30"));
+        assert_eq!(fm.string("e").as_deref(), Some("2026-06-30T14:00:00Z"));
+        assert_eq!(fm.string("f").as_deref(), Some("0.3"));
     }
 
     #[test]

@@ -66,3 +66,41 @@ fn reuses_and_invalidates() {
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&cache);
 }
+
+/// 概念かどうか（OKF 0.3 §3.2）の判定はキャッシュに入り、キャッシュから読んでも同じ分け方になる。
+#[test]
+fn keeps_concept_split() {
+    let root = temp("cache-concepts");
+    let cache = temp("cache-concepts-dir");
+    let mode = CacheMode::Dir(cache.clone());
+    write(&root, "a.md", "---\ntype: X\n---\nalpha\n");
+    write(&root, "README.md", "# 説明\n");
+    write(&root, "notype.md", "---\ntitle: t\n---\n");
+
+    let rels = |b: &Bundle| {
+        (
+            b.pages.iter().map(|p| p.rel.clone()).collect::<Vec<_>>(),
+            b.skipped.iter().map(|p| p.rel.clone()).collect::<Vec<_>>(),
+        )
+    };
+    let (first, s) = Bundle::load_with(&root, &mode).unwrap();
+    assert_eq!((s.cached, s.read), (0, 3));
+    let (second, s) = Bundle::load_with(&root, &mode).unwrap();
+    assert_eq!((s.cached, s.read), (3, 0));
+    assert_eq!(rels(&first), rels(&second));
+    assert_eq!(
+        rels(&second),
+        (
+            vec!["a.md".to_string()],
+            vec!["README.md".to_string(), "notype.md".to_string()]
+        )
+    );
+
+    // type を足すと、読み直して概念になる
+    write(&root, "notype.md", "---\ntitle: t\ntype: Y\n---\n");
+    let (third, _) = Bundle::load_with(&root, &mode).unwrap();
+    assert_eq!(rels(&third).0, vec!["a.md", "notype.md"]);
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&cache);
+}
