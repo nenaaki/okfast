@@ -113,6 +113,8 @@ pub struct Range<'a> {
     pub kind: Kind,
     /// 未解決のページ（`[search.must_read] open_issues`）として必ず読む範囲なら、効く先の主題のページ。
     pub open_issue: Option<&'a str>,
+    /// 置き換えた前のページ（`[search.status] back_ranges`）として必ず読む範囲なら、置き換えた先のページ。
+    pub back_of: Option<&'a str>,
     /// この範囲にまとめた同じ文の範囲と、置き換えた作られたページの行（相対パス, 最初の行, 最後の行）。
     pub also: Vec<(&'a str, usize, usize)>,
 }
@@ -892,6 +894,65 @@ pub fn search_ranges<'a>(
     }
     ranges.extend(recent.into_iter().flatten());
 
+    // 置き換えた前のページ（1 段だけ）を、必ず読む範囲の後ろに足す
+    if cfg.status.back_ranges {
+        let preds = crate::status::Predecessors::new(bundle, &cfg.status.supersedes_keys);
+        let n_must = ranges.iter().take_while(|x| x.kind == Kind::Must).count();
+        let mut added: Vec<Range<'a>> = Vec::new();
+        let latest: Vec<&'a str> = ranges
+            .iter()
+            .filter(|x| matches!(x.kind, Kind::Must | Kind::Top) && x.back_of.is_none())
+            .map(|x| x.rel)
+            .collect();
+        for to in latest {
+            for &(prev, _) in preds.direct(to) {
+                let rel = prev.rel.as_str();
+                if is_excluded(rel) || ranges.iter().chain(&added).any(|x| x.rel == rel) {
+                    continue;
+                }
+                // ほかの範囲にそのページの範囲（見出しだけのものを除く）があれば点のいちばん高いもの、
+                // なければページの冒頭
+                let best = rest
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, x)| {
+                        x.rel == rel
+                            && x.body()
+                                .any(|(_, t)| !t.trim().is_empty() && heading_of(t).is_none())
+                    })
+                    .max_by(|a, b| {
+                        a.1.score
+                            .total_cmp(&b.1.score)
+                            .then(b.1.from.cmp(&a.1.from))
+                    })
+                    .map(|(i, _)| i);
+                let rg = match best {
+                    Some(i) => Some(rest.remove(i)),
+                    None => {
+                        let stub = PageHits {
+                            rel,
+                            page: prev,
+                            boosted: false,
+                            share: 0.0,
+                            hits: Vec::new(),
+                            per_term: Vec::new(),
+                            dates: None,
+                            excluded: false,
+                        };
+                        let p = pages.iter().find(|x| x.rel == rel).unwrap_or(&stub);
+                        head_range(p, cfg.must_read.max_lines, n_terms, score_mode)
+                    }
+                };
+                if let Some(mut rg) = rg {
+                    rg.kind = Kind::Must;
+                    rg.back_of = Some(to);
+                    added.push(rg);
+                }
+            }
+        }
+        ranges.splice(n_must..n_must, added);
+    }
+
     Ok(RangeResult {
         ranges,
         rest,
@@ -1042,6 +1103,7 @@ fn make_range<'a>(
         topic: p.share,
         kind: Kind::Top,
         open_issue: None,
+        back_of: None,
         also: Vec::new(),
     }
 }

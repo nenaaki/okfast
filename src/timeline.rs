@@ -51,6 +51,23 @@ pub struct Entry<'a> {
     pub superseded: Option<Superseded<'a>>,
     /// 行の内容。
     pub text: &'a str,
+    /// この行を変更先とする変更の印の行（前の行。`[search.timeline] back`）。
+    pub previous: Vec<Prev<'a>>,
+    /// 一覧の行の前の行として、バンドル全体から足した行か（返した範囲の外のこともある）。
+    pub back: bool,
+}
+
+/// 前の行（この行を変更先とする変更の印の行）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Prev<'a> {
+    /// ページの相対パス。
+    pub rel: &'a str,
+    /// ファイル上の行番号（1 始まり）。
+    pub line: usize,
+    /// 行の日付。
+    pub date: Date,
+    /// 行の内容。
+    pub text: &'a str,
 }
 
 /// 変更の印。
@@ -170,6 +187,8 @@ pub fn timeline<'a>(
                 kind: kind_of(tl, text),
                 superseded: superseded_of(tl, text, base.or(Some(date))),
                 text,
+                previous: Vec::new(),
+                back: false,
             });
         }
     }
@@ -217,7 +236,165 @@ pub fn timeline<'a>(
             }
         }
     }
+    if tl.back && !tl.superseded.is_empty() && !all.is_empty() {
+        let rs = Resolver {
+            bundle,
+            tl,
+            sources: &sources,
+            table_columns: &cfg.recent.table_columns,
+            pool: &pool,
+        };
+        add_previous(&mut all, &rs, cfg);
+    }
     all
+}
+
+/// 一覧の行の前の行（その行を直接の変更先とする変更の印の行）を添える。印の行はバンドル全体（`[search]
+/// exclude` のページを除く）から集め、一覧になければ足す（足した行の前の行も、`chain_max` 段まで）。
+fn add_previous<'a>(all: &mut Vec<Entry<'a>>, rs: &Resolver<'a, '_>, cfg: &'a SearchConfig) {
+    let tl = rs.tl;
+    let exclude = crate::selector::compile_globset(&cfg.exclude).ok();
+    // 印の行と、その直接の変更先（一覧の行は、たどった連鎖の最初の段。バンドルの印の行は、変更先の日付の
+    // 行が一覧にあるときだけ探す。`None` はまだ探していない、`Some(None)` は見つからなかった）
+    type Target<'a> = Option<Option<(&'a str, usize)>>;
+    let mut marks: Vec<(Entry<'a>, Target<'a>)> = Vec::new();
+    let mut seen: HashSet<(&str, usize)> = HashSet::new();
+    for e in all.iter() {
+        let Some(s) = &e.superseded else { continue };
+        seen.insert((e.rel, e.line));
+        if let Some(Step {
+            rel: Cow::Borrowed(r),
+            line: Some(l),
+            ..
+        }) = s.chain.first()
+        {
+            marks.push((e.clone(), Some(Some((r, l.line)))));
+        }
+    }
+    // 印の部分の文字の並び（ページを読む前のふるい）
+    let frags: Vec<&str> = tl
+        .superseded
+        .iter()
+        .map(|p| match p.split_once(DATE_SLOT) {
+            Some((a, b)) if a.len() >= b.len() => a,
+            Some((_, b)) => b,
+            None => p.as_str(),
+        })
+        .collect();
+    for page in &rs.bundle.pages {
+        let rel = page.rel.as_str();
+        if exclude.as_ref().is_some_and(|g| g.is_match(rel)) {
+            continue;
+        }
+        let body = page.body();
+        if !frags.iter().any(|f| body.contains(f)) {
+            continue;
+        }
+        let line_dates = dates::cached_line_dates(page, rs.sources, rs.table_columns);
+        let base = dates::generated_at(page);
+        let ix = page.text_index();
+        let first = page.body_line();
+        for (i, d) in line_dates.iter().enumerate() {
+            let Some(date) = *d else { continue };
+            let text = ix.line(body, i);
+            if !frags.iter().any(|f| text.contains(f)) || seen.contains(&(rel, first + i)) {
+                continue;
+            }
+            // 変更先は印の日付の行なので、日付の読めない印はたどれない
+            let Some(mark) = superseded_of(tl, text, base.or(Some(date))) else {
+                continue;
+            };
+            if mark.date.is_none() {
+                continue;
+            }
+            let kind = kind_of(tl, text);
+            marks.push((
+                Entry {
+                    date,
+                    rel,
+                    line: first + i,
+                    kind,
+                    superseded: Some(mark),
+                    text,
+                    previous: Vec::new(),
+                    back: true,
+                },
+                None,
+            ));
+        }
+    }
+    if marks.is_empty() {
+        return;
+    }
+    let mut index: std::collections::HashMap<(&str, usize), usize> = all
+        .iter()
+        .enumerate()
+        .map(|(i, e)| ((e.rel, e.line), i))
+        .collect();
+    let mut frontier: Vec<(&str, usize)> = index.keys().copied().collect();
+    frontier.sort_unstable();
+    // 印の行から変更先を探す（一覧の外の行なので、返した範囲の行は探さない）
+    let lone = Resolver { pool: &[], ..*rs };
+    for _ in 0..tl.chain_max.max(1) {
+        let dates: HashSet<Date> = frontier.iter().map(|f| all[index[f]].date).collect();
+        for (m, t) in marks.iter_mut().filter(|(_, t)| t.is_none()) {
+            let Some(d) = m.superseded.as_ref().and_then(|s| s.date) else {
+                *t = Some(None);
+                continue;
+            };
+            if dates.contains(&d) {
+                *t = Some(match lone.next(m.rel, m.line, m.text, m.kind, Some(d)) {
+                    Next::Found(c) => Some((c.rel, c.line)),
+                    _ => None,
+                });
+            }
+        }
+        let mut next = Vec::new();
+        for f in &frontier {
+            for (m, _) in marks.iter().filter(|(_, t)| *t == Some(Some(*f))) {
+                let key = (m.rel, m.line);
+                let at = index[f];
+                if !all[at].previous.iter().any(|p| (p.rel, p.line) == key) {
+                    all[at].previous.push(Prev {
+                        rel: m.rel,
+                        line: m.line,
+                        date: m.date,
+                        text: m.text,
+                    });
+                }
+                if index.contains_key(&key) {
+                    continue;
+                }
+                let mut e = m.clone();
+                if let Some(s) = e.superseded.as_mut() {
+                    let (chain, end) = rs.chain(e.rel, e.line, e.text, e.kind, s.date);
+                    s.chain = chain;
+                    s.end = end;
+                }
+                index.insert(key, all.len());
+                all.push(e);
+                next.push(key);
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    for e in all.iter_mut() {
+        e.previous.sort_by(|a, b| {
+            b.date
+                .cmp(&a.date)
+                .then(a.rel.cmp(b.rel))
+                .then(a.line.cmp(&b.line))
+        });
+    }
+    all.sort_by(|a, b| {
+        b.date
+            .cmp(&a.date)
+            .then(a.rel.cmp(b.rel))
+            .then(a.line.cmp(&b.line))
+    });
 }
 
 /// 一覧に出せる行か（空行・表の区切りの行・脚注の定義を除く）。

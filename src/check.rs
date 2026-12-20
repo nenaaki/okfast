@@ -1037,12 +1037,12 @@ fn check_status(bundle: &Bundle, config: &Config, report: &mut Report) {
             _ => {}
         }
     }
-    if deprecated == 0 && other.is_empty() {
+    if deprecated == 0 && other.is_empty() && sc.supersedes_keys.is_empty() {
         return;
     }
     let mut s = SectionBuilder::new(format!(
-        "[search.status] demote = {}・follow = {}",
-        sc.demote, sc.follow
+        "[search.status] demote = {}・follow = {}・back = {}・back_ranges = {}",
+        sc.demote, sc.follow, sc.back, sc.back_ranges
     ));
     s.info(format!(
         "deprecated のページ {deprecated}・一覧にない status のページ {}{}",
@@ -1063,6 +1063,28 @@ fn check_status(bundle: &Bundle, config: &Config, report: &mut Report) {
         s.warn(format!(
             "superseded_by をたどって現在のページに着かない: {}",
             list(&broken)
+        ));
+    }
+    // 逆引き（置き換えた前のページ）
+    let preds = crate::status::Predecessors::new(bundle, &sc.supersedes_keys);
+    let (mut by_superseded, mut by_key) = (0usize, 0usize);
+    for p in &bundle.pages {
+        for (_, via) in preds.direct(&p.rel) {
+            match via {
+                crate::status::BackVia::SupersededBy => by_superseded += 1,
+                crate::status::BackVia::Key(_) => by_key += 1,
+            }
+        }
+    }
+    if by_superseded + by_key > 0 {
+        s.info(format!(
+            "置き換えた前のページへの逆引き: superseded_by から {by_superseded}・supersedes_keys から {by_key}"
+        ));
+    }
+    if !sc.supersedes_keys.is_empty() && by_key == 0 {
+        s.warn(format!(
+            "supersedes_keys（{}）の値で、バンドルの中のページを指すものがない",
+            sc.supersedes_keys.join("、")
         ));
     }
     report.sections.push(s.0);

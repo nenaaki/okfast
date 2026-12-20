@@ -520,6 +520,17 @@ pub struct StatusConfig {
     /// `deprecated` のページの範囲に、`superseded_by` をたどった置き換え先を添える。
     #[serde(default = "default_true")]
     pub follow: bool,
+    /// 範囲のページを `superseded_by` で指している（置き換えられた）前のページを、`[search.timeline]
+    /// chain_max` 段までさかのぼって範囲に添える。
+    #[serde(default = "default_true")]
+    pub back: bool,
+    /// バンドル独自の「置き換えた前のページを指すキー」（値はパス）。`superseded_by` の逆向きとして扱う。
+    #[serde(default)]
+    pub supersedes_keys: Vec<String>,
+    /// 必ず読む範囲・関連度の上位の範囲のページが置き換えた前のページ（1 段だけ）を、必ず読む範囲として足す
+    /// （`[search.must_read] max_lines` 行まで）。
+    #[serde(default)]
+    pub back_ranges: bool,
 }
 
 impl Default for StatusConfig {
@@ -527,6 +538,9 @@ impl Default for StatusConfig {
         StatusConfig {
             demote: default_demote(),
             follow: true,
+            back: true,
+            supersedes_keys: Vec::new(),
+            back_ranges: false,
         }
     }
 }
@@ -571,6 +585,10 @@ pub struct TimelineConfig {
     /// 変更の印の行から変更先をたどる段数の上限（1 以上）。
     #[serde(default = "default_chain_max")]
     pub chain_max: usize,
+    /// 一覧の行を変更先とする変更の印の行（前の行）を、バンドル全体から探して添える（`chain_max` 段まで）。
+    /// 前の行が一覧にも返した範囲にもなければ、一覧に足す。
+    #[serde(default = "default_true")]
+    pub back: bool,
 }
 
 impl Default for TimelineConfig {
@@ -582,6 +600,7 @@ impl Default for TimelineConfig {
             kinds_only: true,
             hits_only: true,
             chain_max: default_chain_max(),
+            back: true,
         }
     }
 }

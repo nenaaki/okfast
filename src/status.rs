@@ -5,6 +5,7 @@
 //!   `deprecated` なら、その `superseded_by` をたどる
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use crate::bundle::{Bundle, Page};
 use crate::markdown::{PathTarget, resolve_path};
@@ -152,5 +153,118 @@ pub fn replacement<'a>(bundle: &'a Bundle, page: &Page, max: usize) -> Option<Re
         }
         cur_rel = next.rel.as_str();
         cur_value = next.frontmatter().string(SUPERSEDED_BY);
+    }
+}
+
+/// 置き換えた前のページを、どのキーで知ったか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackVia<'k> {
+    /// 前のページの `superseded_by`（前のページが `deprecated` のときだけ）。
+    SupersededBy,
+    /// このページの、前のページを指すキー（`[search.status] supersedes_keys`）。
+    Key(&'k str),
+}
+
+/// 置き換えた前のページ。
+#[derive(Debug, Clone, Copy)]
+pub struct Back<'a, 'k> {
+    /// 前のページ。
+    pub page: &'a Page,
+    /// 何段さかのぼったか（直接の前が 1）。
+    pub depth: usize,
+    /// どのキーで知ったか。
+    pub via: BackVia<'k>,
+}
+
+/// `superseded_by` の逆引き（置き換え先 → 置き換えられた前のページ）。
+#[derive(Debug, Default)]
+pub struct Predecessors<'a, 'k> {
+    map: HashMap<&'a str, Vec<(&'a Page, BackVia<'k>)>>,
+}
+
+impl<'a, 'k> Predecessors<'a, 'k> {
+    /// バンドル全体から作る。`superseded_by` は `deprecated` のページのものだけを使う（OKF 0.3 §5.4）。
+    /// `keys` はバンドル独自の、置き換えた前のページを指すキー（どの状態のページでも使う）。
+    pub fn new(bundle: &'a Bundle, keys: &'k [String]) -> Self {
+        let mut map: HashMap<&'a str, Vec<(&'a Page, BackVia<'k>)>> = HashMap::new();
+        let mut add = |to: &'a str, from: &'a Page, via: BackVia<'k>| {
+            if to == from.rel {
+                return;
+            }
+            let v = map.entry(to).or_default();
+            if !v.iter().any(|(p, _)| p.rel == from.rel) {
+                v.push((from, via));
+            }
+        };
+        for p in &bundle.pages {
+            let fm = p.frontmatter();
+            if Status::of(p) == Status::Deprecated {
+                if let Some(v) = fm.string(SUPERSEDED_BY) {
+                    if let Some(PathTarget::Bundle(t)) = resolve_path(&p.rel, &v) {
+                        if let Some(to) = bundle.page(&t) {
+                            add(to.rel.as_str(), p, BackVia::SupersededBy);
+                        }
+                    }
+                }
+            }
+            for k in keys {
+                for v in fm.strings(k) {
+                    if let Some(PathTarget::Bundle(t)) = resolve_path(&p.rel, &v) {
+                        if let Some(prev) = bundle.page(&t) {
+                            add(p.rel.as_str(), prev, BackVia::Key(k));
+                        }
+                    }
+                }
+            }
+        }
+        for v in map.values_mut() {
+            v.sort_by(|a, b| a.0.rel.cmp(&b.0.rel));
+        }
+        Predecessors { map }
+    }
+
+    /// 逆引きが空か。
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// `rel` を直接置き換え先とする前のページ（パスの順）。
+    pub fn direct(&self, rel: &str) -> &[(&'a Page, BackVia<'k>)] {
+        self.map.get(rel).map_or(&[], Vec::as_slice)
+    }
+
+    /// `rel` から前のページを `max` 段までさかのぼる（近い段から、同じ段はパスの順）。輪になったページは
+    /// 1 度だけ出す。2 つ目は `max` 段で止めたときに、さらに前のページがあるか。
+    pub fn chain(&self, rel: &str, max: usize) -> (Vec<Back<'a, 'k>>, bool) {
+        let mut out: Vec<Back<'a, 'k>> = Vec::new();
+        let mut seen: Vec<&str> = vec![rel];
+        let mut frontier: Vec<&str> = vec![rel];
+        for depth in 1..=max.max(1) {
+            let mut next = Vec::new();
+            for r in &frontier {
+                for &(p, via) in self.direct(r) {
+                    if seen.contains(&p.rel.as_str()) {
+                        continue;
+                    }
+                    seen.push(p.rel.as_str());
+                    out.push(Back {
+                        page: p,
+                        depth,
+                        via,
+                    });
+                    next.push(p.rel.as_str());
+                }
+            }
+            if next.is_empty() {
+                return (out, false);
+            }
+            frontier = next;
+        }
+        let more = frontier.iter().any(|r| {
+            self.direct(r)
+                .iter()
+                .any(|(p, _)| !seen.contains(&p.rel.as_str()))
+        });
+        (out, more)
     }
 }
