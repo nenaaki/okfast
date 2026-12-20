@@ -1,4 +1,4 @@
-//! okfast — OKF 0.2 を最高速で扱うためのライブラリ。
+//! okfast — OKF 0.3 を最高速で扱うためのライブラリ。
 //!
 //! - [`bundle`] — バンドルの読み込み（frontmatter は未知のキーごと保持）
 //! - [`config`] — バンドルごとの設定 `okfast.toml`
@@ -36,4 +36,4 @@ pub mod timeline;
 pub use error::{Error, Result};
 
 /// 対応する OKF 仕様のバージョン。
-pub const OKF_VERSION: &str = "0.2";
+pub const OKF_VERSION: &str = "0.3";

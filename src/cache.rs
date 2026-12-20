@@ -7,13 +7,16 @@
 //!   （Windows ではディレクトリの列挙で取れるので、ファイルを開かない）
 //! - キャッシュはバンドルの中に置かない。既定は `%LOCALAPPDATA%\okfast`（`OKFAST_CACHE_DIR` で変更可）
 //! - キャッシュが壊れていたり形式が古かったりしたら、黙って作り直す
+//! - ページが概念か（OKF 0.3 §3.2）の判定も持つ。判定には frontmatter の YAML の解析が要り、全ページでは
+//!   読み込みの時間の 2 割ほどになるため。判定の仕方を変えたら [`VERSION`] を上げる
 
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"OKFASTC\0";
-const VERSION: u32 = 1;
+/// キャッシュの形式の版。形式か、概念の判定の仕方（[`crate::bundle::Page::is_concept`]）を変えたら上げる。
+pub const VERSION: u32 = 2;
 
 /// ファイルのサイズと更新日時。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +83,8 @@ pub struct Entry {
     pub stamp: Stamp,
     /// 本文（frontmatter を含む全文）。
     pub text: String,
+    /// 概念か（OKF 0.3 §3.2）。
+    pub concept: bool,
 }
 
 /// キャッシュファイルを読む。なければ・壊れていれば `None`。
@@ -102,11 +107,17 @@ fn decode(buf: &[u8]) -> Option<HashMap<String, Entry>> {
         let mtime_ns = r.u64()?;
         let text_len = r.u64()? as usize;
         let text = std::str::from_utf8(r.take(text_len)?).ok()?.to_string();
+        let concept = match r.take(1)?[0] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
         map.insert(
             rel,
             Entry {
                 stamp: Stamp { size, mtime_ns },
                 text,
+                concept,
             },
         );
     }
@@ -133,22 +144,23 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// キャッシュファイルを書く（一時ファイルに書いてから置き換える）。
+/// キャッシュファイルを書く（一時ファイルに書いてから置き換える）。各件は（相対パス, サイズと更新日時, 全文, 概念か）。
 pub fn write<'a>(
     path: &Path,
-    entries: impl ExactSizeIterator<Item = (&'a str, Stamp, &'a str)>,
+    entries: impl ExactSizeIterator<Item = (&'a str, Stamp, &'a str, bool)>,
 ) -> std::io::Result<()> {
     let mut buf = Vec::new();
     buf.extend_from_slice(MAGIC);
     buf.extend_from_slice(&VERSION.to_le_bytes());
     buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-    for (rel, stamp, text) in entries {
+    for (rel, stamp, text, concept) in entries {
         buf.extend_from_slice(&(rel.len() as u32).to_le_bytes());
         buf.extend_from_slice(rel.as_bytes());
         buf.extend_from_slice(&stamp.size.to_le_bytes());
         buf.extend_from_slice(&stamp.mtime_ns.to_le_bytes());
         buf.extend_from_slice(&(text.len() as u64).to_le_bytes());
         buf.extend_from_slice(text.as_bytes());
+        buf.push(u8::from(concept));
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -175,10 +187,16 @@ mod tests {
             size: 3,
             mtime_ns: 42,
         };
-        write(&path, [("a/b.md", s, "本文"), ("c.md", s, "")].into_iter()).unwrap();
+        write(
+            &path,
+            [("a/b.md", s, "本文", true), ("c.md", s, "", false)].into_iter(),
+        )
+        .unwrap();
         let m = read(&path).unwrap();
         assert_eq!(m["a/b.md"].text, "本文");
         assert_eq!(m["a/b.md"].stamp, s);
+        assert!(m["a/b.md"].concept);
+        assert!(!m["c.md"].concept);
         assert_eq!(m.len(), 2);
 
         let mut bytes = std::fs::read(&path).unwrap();

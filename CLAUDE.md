@@ -4,12 +4,12 @@
 
 ## プロジェクト概要
 
-okfast は **OKF 0.2 を最高速で取り扱う** ための Rust 製ライブラリ兼 CLI。
+okfast は **OKF 0.3 を最高速で取り扱う** ための Rust 製ライブラリ兼 CLI。
 判断に迷ったら「仕様に正しく、かつ速い」方を選ぶ。正しさを犠牲にした高速化はしない。
 
-- 対応仕様: OKF 0.2（定数 `okfast::OKF_VERSION`）
-- 仕様の一次資料: https://github.com/GoogleCloudPlatform/knowledge-catalog/blob/main/okf/SPEC.md （メモは `docs/spec/`）。
-- OKF 0.2 で必須なのは frontmatter の `type` だけで、type の値もキーも自由（§4.1）。**特定のバンドルの約束（層・type 名・辞書の場所など）を本体に書き込まない。** バンドルごとの違いは `okfast.toml` で宣言させる。未知の type・キーで失敗してはならない（§11）。
+- 対応仕様: OKF 0.3（定数 `okfast::OKF_VERSION`）。v0.2 との互換（§12.1 のフォールバック）は持たない
+- 仕様の一次資料: https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md （メモは `docs/spec/`）。GoogleCloudPlatform の下の写しは更新が止まっているので使わない。
+- OKF 0.3 で必須なのは frontmatter の `type` だけで、type の値もキーも自由（§4.1）。**特定のバンドルの約束（層・type 名・辞書の場所など）を本体に書き込まない。** バンドルごとの違いは `okfast.toml` で宣言させる。未知の type・キーで失敗してはならない（§11）。`type` のない `.md` は概念ではないので、どのコマンドも読まない（§3.2）。
 - 仕様の一次資料はほかにもあれば `docs/spec/` に置く。仕様が不明な点は推測で実装せず、ユーザーに確認する。
 
 ## コマンド

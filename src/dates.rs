@@ -1,8 +1,11 @@
 //! 行の日付の取り出し。
 //!
-//! OKF 0.2 には日付をどこに書くかの決まりがないので、どこから取るかは設定（`[search.recent] date_sources`）で
+//! OKF 0.3 には本文の日付をどこに書くかの決まりがないので、どこから取るかは設定（`[search.recent] date_sources`）で
 //! 宣言させる。日付の書式は `YYYY-MM-DD` と `YYYY/MM/DD`（月・日は 1 桁も可）。表のセルは、日付で始まるときだけ
 //! その日付を使い（[`cell_date`]）、年のない日付（`M-D`・`M/D`）はページを書いた日（`generated.at`）の年で読む。
+//!
+//! frontmatter の時刻のキー（`generated.at`・`stale_after` など）は、OKF 0.3 §5 の書式（RFC 3339 の
+//! `date-time` か `full-date`）だけを読む（[`parse_timestamp`]）。
 
 use crate::bundle::Page;
 use crate::markdown::{self, footnote_def};
@@ -130,14 +133,119 @@ fn ymd(year: u32, month: u32, day: u32) -> Option<Date> {
     Some(year * 10000 + month * 100 + day)
 }
 
-/// ページを書いた日（OKF 0.2 §5.2 の `generated.at`）。年のない日付の年を決める基準にする。
+/// ページを書いた日（OKF 0.3 §5.2 の `generated.at`）。年のない日付の年を決める基準にする。
+/// §5 の書式で読めなければ `None`。日付は書かれたとおり（オフセットを UTC に直す前）の日付。
 pub fn generated_at(page: &Page) -> Option<Date> {
-    let at = page.frontmatter().get_path(&["generated", "at"])?;
-    let s = match at {
-        yaml_rust2::Yaml::String(s) | yaml_rust2::Yaml::Real(s) => s.as_str(),
+    match page.frontmatter().get_path(&["generated", "at"])? {
+        yaml_rust2::Yaml::String(s) => parse_timestamp(s).map(|t| t.date),
+        _ => None,
+    }
+}
+
+/// OKF 0.3 §5 の時刻。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timestamp {
+    /// UTC の 1970-01-01T00:00:00Z からの秒。
+    pub secs: i64,
+    /// 秒の端数（ナノ秒）。
+    pub nanos: u32,
+    /// 書かれたとおりの日付（オフセットを UTC に直す前）。
+    pub date: Date,
+}
+
+impl PartialOrd for Timestamp {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Timestamp {
+    /// 時刻の前後（UTC に直した瞬間）で比べる。
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.secs, self.nanos).cmp(&(other.secs, other.nanos))
+    }
+}
+
+/// OKF 0.3 §5 の時刻を読む。RFC 3339 の `date-time`（オフセット必須。例 `2026-06-30T14:00:00Z`・
+/// `2026-06-30T23:00:00+09:00`）か `full-date`（例 `2026-06-30`。その日の UTC の 0 時）だけを読み、
+/// ほかの書式（オフセットのない日時・`2026/06/30` など）は `None`。前後の空白は許さない。
+pub fn parse_timestamp(s: &str) -> Option<Timestamp> {
+    let b = s.as_bytes();
+    let num = |from: usize, len: usize| -> Option<u32> {
+        let d = b.get(from..from + len)?;
+        d.iter()
+            .all(u8::is_ascii_digit)
+            .then(|| d.iter().fold(0u32, |v, c| v * 10 + u32::from(c - b'0')))
+    };
+    // full-date: YYYY-MM-DD（桁は固定）
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
+        return None;
+    }
+    let date = ymd(year, month, day)?;
+    let days = days_from_civil(year, month, day);
+    if b.len() == 10 {
+        return Some(Timestamp {
+            secs: days * 86_400,
+            nanos: 0,
+            date,
+        });
+    }
+    // date-time: full-date "T" HH:MM:SS [.frac] (Z | ±HH:MM)
+    if !matches!(b.get(10), Some(b'T' | b't'))
+        || b.get(13) != Some(&b':')
+        || b.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let (h, mi, sec) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    // 秒は閏秒の 60 まで（RFC 3339 §5.6）
+    if h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    let mut i = 19;
+    let mut nanos = 0u32;
+    if b.get(i) == Some(&b'.') {
+        let start = i + 1;
+        i = start;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            if i - start < 9 {
+                nanos = nanos * 10 + u32::from(b[i] - b'0');
+            }
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        for _ in (i - start).min(9)..9 {
+            nanos *= 10;
+        }
+    }
+    let offset = match b.get(i)? {
+        b'Z' | b'z' if b.len() == i + 1 => 0i64,
+        sign @ (b'+' | b'-') if b.len() == i + 6 && b[i + 3] == b':' => {
+            let (oh, om) = (num(i + 1, 2)?, num(i + 4, 2)?);
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let o = i64::from(oh * 3600 + om * 60);
+            if *sign == b'-' { -o } else { o }
+        }
         _ => return None,
     };
-    date_at(s.trim().as_bytes()).map(|(d, _)| d)
+    let secs = days * 86_400 + i64::from(h * 3600 + mi * 60 + sec) - offset;
+    Some(Timestamp { secs, nanos, date })
+}
+
+/// 1970-01-01 からの日数（先発グレゴリオ暦）。
+fn days_from_civil(year: u32, month: u32, day: u32) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// 表のセルの日付。セル（前後の空白を除く）が日付で始まるときだけ、その日付を返す。文の途中の日付
@@ -456,6 +564,41 @@ mod tests {
             &[],
         );
         assert_eq!(d[2], None);
+    }
+
+    #[test]
+    fn timestamps() {
+        let t = |s| parse_timestamp(s);
+        assert_eq!(t("1970-01-01").map(|x| x.secs), Some(0));
+        assert_eq!(t("2026-06-30").map(|x| x.secs), Some(1_782_777_600));
+        assert_eq!(t("2026-06-30T00:00:00Z"), t("2026-06-30"));
+        // オフセットは UTC に直して比べる。日付は書かれたとおり
+        let jst = t("2026-07-01T09:00:00+09:00").unwrap();
+        assert_eq!(jst.secs, t("2026-07-01T00:00:00Z").unwrap().secs);
+        assert_eq!(jst.date, 20260701);
+        assert_eq!(
+            t("2026-06-30T19:00:00-05:00").unwrap().secs,
+            t("2026-07-01T00:00:00z").unwrap().secs
+        );
+        let f = t("2026-06-30T14:00:00.25Z").unwrap();
+        assert_eq!(f.nanos, 250_000_000);
+        assert!(f > t("2026-06-30T14:00:00Z").unwrap());
+        assert_eq!(t("2024-02-29").map(|x| x.date), Some(20240229));
+        // ほかの書式は読まない（§5）
+        for bad in [
+            "2026-06-30T14:00:00",
+            "2026/06/30",
+            "2026-6-30",
+            "2023-02-29",
+            "2026-06-30 14:00:00Z",
+            " 2026-06-30",
+            "2026-06-30T24:00:00Z",
+            "2026-06-30T14:00:00+0900",
+            "2026-06-30T14:00:00.Z",
+            "2026-06-30Z",
+        ] {
+            assert_eq!(t(bad), None, "{bad}");
+        }
     }
 
     #[test]
