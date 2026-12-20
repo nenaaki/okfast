@@ -782,6 +782,18 @@ fn write_search_ranges(o: &mut String, bundle: &Bundle) {
     let _ = writeln!(o, "# [search.status]");
     let _ = writeln!(o, "# demote = 0.5    # 点に掛ける倍率（1.0 で下げない）");
     let _ = writeln!(o, "# follow = true   # 置き換え先を添える");
+    let _ = writeln!(
+        o,
+        "# back = true     # 置き換えた前のページ（superseded_by の逆）を添える"
+    );
+    let _ = writeln!(
+        o,
+        "# supersedes_keys = []   # 置き換えた前のページを指す、バンドル独自のキー"
+    );
+    let _ = writeln!(
+        o,
+        "# back_ranges = false    # 置き換えた前のページ（1 段）を必ず読む範囲に足す"
+    );
     let _ = writeln!(o);
     let _ = writeln!(
         o,
@@ -799,6 +811,10 @@ fn write_search_ranges(o: &mut String, bundle: &Bundle) {
     let _ = writeln!(
         o,
         "# chain_max  = 8   # 変更の印の行のリンクから変更先をたどる段数の上限"
+    );
+    let _ = writeln!(
+        o,
+        "# back       = true  # 一覧の行を変更先とする印の行（前の行）をバンドル全体から探して添える"
     );
     let _ = writeln!(o);
     let _ = writeln!(

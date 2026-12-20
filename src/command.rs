@@ -830,8 +830,26 @@ fn search_ranges(
         .iter()
         .map(|rg| follow_of(rg, &r, cx.bundle, cfg))
         .collect();
+    let preds = if cfg.status.back {
+        crate::status::Predecessors::new(cx.bundle, &cfg.status.supersedes_keys)
+    } else {
+        crate::status::Predecessors::default()
+    };
+    let backs: Vec<Backs<'_>> = r
+        .ranges
+        .iter()
+        .map(|rg| backs_of(rg, &r, &preds, cfg))
+        .collect();
     if o.json {
-        print_ranges_json(&q, &r, cfg, dict, &o.paths, (&bodies, &tl, &follows), out);
+        print_ranges_json(
+            &q,
+            &r,
+            cfg,
+            dict,
+            &o.paths,
+            (&bodies, &tl, &follows, &backs),
+            out,
+        );
         return Ok(code);
     }
 
@@ -963,6 +981,9 @@ fn search_ranges(
             }
             if let Some(f) = &follows[i] {
                 let _ = writeln!(out, "  {}", f.describe());
+            }
+            for line in backs[i].describe() {
+                let _ = writeln!(out, "  {line}");
             }
         }
     }
@@ -1107,6 +1128,18 @@ fn print_timeline_entry(e: &timeline::Entry<'_>, out: &mut impl Write) {
             line.push_str(&format!("｜最新は不明（{why}）"));
         }
     }
+    for p in &e.previous {
+        line.push_str(&format!(
+            "｜← 前: {}:{}（{}「{}」）",
+            p.rel,
+            p.line,
+            dates::format(p.date),
+            snippet(p.text.trim(), LATEST_SNIPPET)
+        ));
+    }
+    if e.back {
+        line.push_str("｜（前の行として足した行）");
+    }
     let _ = writeln!(out, "{line}");
 }
 
@@ -1134,6 +1167,9 @@ fn range_notes(rg: &ranges::Range<'_>, cfg: &crate::config::SearchConfig) -> Vec
     }
     if let Some(t) = rg.open_issue {
         notes.push(format!("未解決: {t} に効く"));
+    }
+    if let Some(t) = rg.back_of {
+        notes.push(format!("置き換えた前: {t} の前"));
     }
     let st = Status::of(rg.page);
     if st.is_not_current() {
@@ -1204,35 +1240,124 @@ fn follow_of<'a>(
         return None;
     }
     let rep = crate::status::replacement(bundle, rg.page, cfg.timeline.chain_max)?;
-    let latest = rep.latest().map(|page| {
-        let best = r
-            .ranges
-            .iter()
-            .chain(&r.rest)
-            .filter(|x| x.rel == page.rel)
-            .max_by(|a, b| a.score.total_cmp(&b.score).then(b.from.cmp(&a.from)));
-        match best {
-            Some(x) => (page.rel.as_str(), x.from, x.to, x.heading),
-            None => {
-                // ページの冒頭
-                let o = page.outline();
-                let first = page.body_line();
-                match ranges::head_span(page, cfg.sections.max_lines) {
-                    Some((start, end)) => (
-                        page.rel.as_str(),
-                        first + start,
-                        first + end,
-                        o.sections
-                            .first()
-                            .and_then(|s| s.heading)
-                            .map(|h| o.headings[h].text.as_str()),
-                    ),
-                    None => (page.rel.as_str(), first, first, None),
-                }
-            }
-        }
-    });
+    let latest = rep.latest().map(|page| page_span(page, r, cfg).0);
     Some(Follow { rep, latest })
+}
+
+/// 範囲（相対パス, 最初の行, 最後の行, 見出し）。
+type Span<'a> = (&'a str, usize, usize, Option<&'a str>);
+
+/// ページを指すときの範囲と日付: 結果（上位・ほかの範囲）にそのページの範囲（見出しだけの範囲を除く）が
+/// あれば点のいちばん高いもの、なければページの冒頭（日付は `generated.at`）。
+fn page_span<'a>(
+    page: &'a crate::bundle::Page,
+    r: &ranges::RangeResult<'a>,
+    cfg: &crate::config::SearchConfig,
+) -> (Span<'a>, Option<dates::Date>) {
+    let best = r
+        .ranges
+        .iter()
+        .chain(&r.rest)
+        .filter(|x| {
+            x.rel == page.rel
+                && x.body()
+                    .any(|(_, t)| !t.trim().is_empty() && crate::sections::heading_of(t).is_none())
+        })
+        .max_by(|a, b| a.score.total_cmp(&b.score).then(b.from.cmp(&a.from)));
+    if let Some(x) = best {
+        return ((page.rel.as_str(), x.from, x.to, x.heading), x.date);
+    }
+    let o = page.outline();
+    let first = page.body_line();
+    let span = match ranges::head_span(page, cfg.sections.max_lines) {
+        Some((start, end)) => (
+            page.rel.as_str(),
+            first + start,
+            first + end,
+            o.sections
+                .first()
+                .and_then(|s| s.heading)
+                .map(|h| o.headings[h].text.as_str()),
+        ),
+        None => (page.rel.as_str(), first, first, None),
+    };
+    (span, dates::generated_at(page))
+}
+
+/// 範囲のページが置き換えた前のページ（`superseded_by` の逆。`[search.status] back`）。
+#[derive(Default)]
+struct Backs<'a> {
+    items: Vec<(crate::status::Back<'a, 'a>, Span<'a>, Option<dates::Date>)>,
+    /// `chain_max` 段で止めたが、さらに前がある。
+    more: bool,
+}
+
+impl Backs<'_> {
+    /// テキストの出力の行: `← 置き換えた前（superseded_by の逆）: パス:開始行-終了行［日付｜§見出し］（status: …）`。
+    /// 2 段目からは矢印を重ね、何段前かを添える。
+    fn describe(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .items
+            .iter()
+            .map(|(b, (rel, from, to, heading), date)| {
+                let via = match b.via {
+                    crate::status::BackVia::SupersededBy => "superseded_by の逆",
+                    crate::status::BackVia::Key(k) => k,
+                };
+                let mut s = "←".repeat(b.depth);
+                s.push_str(" 置き換えた前（");
+                s.push_str(via);
+                if b.depth > 1 {
+                    s.push_str(&format!("・{} 段前", b.depth));
+                }
+                s.push_str(&format!("）: {rel}:{from}-{to}"));
+                let mut notes: Vec<String> = Vec::new();
+                if let Some(d) = date {
+                    notes.push(dates::format(*d));
+                }
+                if let Some(h) = heading {
+                    notes.push(format!("§{h}"));
+                }
+                if !notes.is_empty() {
+                    s.push_str(&format!("［{}］", notes.join("｜")));
+                }
+                let st = Status::of(b.page);
+                if let Some(v) = st.raw() {
+                    s.push_str(&format!("（status: {v}）"));
+                }
+                s
+            })
+            .collect();
+        if self.more {
+            out.push(format!(
+                "← さらに前がある（{} 段までで止めた。[search.timeline] chain_max）",
+                self.items.iter().map(|x| x.0.depth).max().unwrap_or(0)
+            ));
+        }
+        out
+    }
+}
+
+fn backs_of<'a>(
+    rg: &ranges::Range<'a>,
+    r: &ranges::RangeResult<'a>,
+    preds: &crate::status::Predecessors<'a, 'a>,
+    cfg: &crate::config::SearchConfig,
+) -> Backs<'a> {
+    if preds.is_empty() {
+        return Backs::default();
+    }
+    let (chain, more) = preds.chain(rg.rel, cfg.timeline.chain_max);
+    Backs {
+        items: chain
+            .into_iter()
+            .map(|b| {
+                let (span, date) = page_span(b.page, r, cfg);
+                (b, span, date)
+            })
+            .collect(),
+        more,
+    }
 }
 
 /// ページの `stale_after`（OKF 0.3 §5.5）の今の状態。切れたか書式の誤り（新しいものとして扱わない）なら返す。
@@ -1299,6 +1424,14 @@ fn print_range(
     }
 }
 
+/// 範囲ごとの本文の選び方・時系列・置き換え先・置き換えた前（search の出力に添えるもの）。
+type RangeExtras<'s, 'a> = (
+    &'s [BodyChoice],
+    &'s [timeline::Entry<'a>],
+    &'s [Option<Follow<'a>>],
+    &'s [Backs<'a>],
+);
+
 /// 結果を 1 行の JSON で出す。書式は README の「search の JSON」。
 fn print_ranges_json(
     q: &Query,
@@ -1306,7 +1439,7 @@ fn print_ranges_json(
     cfg: &crate::config::SearchConfig,
     dict: &Dictionary,
     paths: &[String],
-    (bodies, tl, follows): (&[BodyChoice], &[timeline::Entry<'_>], &[Option<Follow<'_>>]),
+    (bodies, tl, follows, backs): RangeExtras<'_, '_>,
     out: &mut impl Write,
 ) {
     use serde::Serialize;
@@ -1338,6 +1471,15 @@ fn print_ranges_json(
         chain: Vec<JTarget<'a>>,
         chain_end: Option<&'static str>,
         latest: Option<JLatest<'a>>,
+        previous: Vec<JPrev<'a>>,
+        back: bool,
+        text: std::borrow::Cow<'a, str>,
+    }
+    #[derive(Serialize)]
+    struct JPrev<'a> {
+        date: String,
+        rel: &'a str,
+        line: usize,
         text: std::borrow::Cow<'a, str>,
     }
     #[derive(Serialize)]
@@ -1370,6 +1512,17 @@ fn print_ranges_json(
         chain: Vec<&'a str>,
         chain_end: &'static str,
         latest: Option<JSpan<'a>>,
+    }
+    #[derive(Serialize)]
+    struct JBack<'a> {
+        rel: &'a str,
+        from: usize,
+        to: usize,
+        heading: Option<&'a str>,
+        date: Option<String>,
+        status: Option<String>,
+        depth: usize,
+        via: &'a str,
     }
     #[derive(Serialize)]
     struct JSpan<'a> {
@@ -1412,6 +1565,9 @@ fn print_ranges_json(
         stale: bool,
         status: Option<String>,
         superseded_by: Option<JFollow<'a>>,
+        supersedes: Vec<JBack<'a>>,
+        supersedes_more: bool,
+        back_of: Option<&'a str>,
         open_issue: Option<&'a str>,
         also: Vec<String>,
         hits: Vec<JHit<'a>>,
@@ -1462,7 +1618,8 @@ fn print_ranges_json(
         .iter()
         .zip(bodies)
         .zip(follows)
-        .map(|((x, &b), f)| JRange {
+        .zip(backs)
+        .map(|(((x, &b), f), bk)| JRange {
             rel: x.rel,
             from: x.from,
             to: x.to,
@@ -1495,6 +1652,25 @@ fn print_ranges_json(
                     heading,
                 }),
             }),
+            supersedes: bk
+                .items
+                .iter()
+                .map(|(b, (rel, from, to, heading), date)| JBack {
+                    rel,
+                    from: *from,
+                    to: *to,
+                    heading: *heading,
+                    date: date.map(dates::format),
+                    status: Status::of(b.page).raw().map(str::to_string),
+                    depth: b.depth,
+                    via: match b.via {
+                        crate::status::BackVia::SupersededBy => "superseded_by",
+                        crate::status::BackVia::Key(k) => k,
+                    },
+                })
+                .collect(),
+            supersedes_more: bk.more,
+            back_of: x.back_of,
             open_issue: x.open_issue,
             also: x
                 .also
@@ -1599,6 +1775,17 @@ fn print_ranges_json(
                         text: clip(l.text, GrepOptions::MAX_COLUMNS),
                     })
                 }),
+                previous: e
+                    .previous
+                    .iter()
+                    .map(|p| JPrev {
+                        date: dates::format(p.date),
+                        rel: p.rel,
+                        line: p.line,
+                        text: clip(p.text, GrepOptions::MAX_COLUMNS),
+                    })
+                    .collect(),
+                back: e.back,
                 text: clip(e.text, GrepOptions::MAX_COLUMNS),
             })
             .collect(),
