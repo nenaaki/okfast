@@ -27,6 +27,28 @@ pub struct Config {
     /// 最新の結論に追いついていない記述の候補（`okfast drift`）。
     #[serde(default)]
     pub drift: DriftConfig,
+    /// ページのまとまり（結論のページと経緯のページなど、同じ主題の家族）。
+    #[serde(default)]
+    pub families: FamiliesConfig,
+}
+
+/// ページのまとまり（家族）の宣言。代表のページと、それに付随するページをつなぐ。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FamiliesConfig {
+    /// 代表のページの frontmatter で、付随するページを指すキー（値はパスの欄。OKF 0.3 §6 の規則で解決する）。
+    #[serde(default)]
+    pub link_keys: Vec<String>,
+    /// 付随するページの名前の接尾辞（拡張子の前）。`<名前><接尾辞>.md` は、同じディレクトリの `<名前>.md` に付随する。
+    #[serde(default)]
+    pub suffix: Vec<String>,
+}
+
+impl FamiliesConfig {
+    /// 何か宣言されているか。
+    pub fn is_empty(&self) -> bool {
+        self.link_keys.is_empty() && self.suffix.is_empty()
+    }
 }
 
 /// `okfast drift` の設定。

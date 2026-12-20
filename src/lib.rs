@@ -25,6 +25,7 @@ pub mod dates;
 pub mod drift;
 pub mod error;
 pub mod eval;
+pub mod families;
 pub mod frontmatter;
 pub mod init;
 pub mod markdown;

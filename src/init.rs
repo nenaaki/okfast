@@ -375,7 +375,52 @@ pub fn draft(bundle: &Bundle) -> String {
     }
     let _ = writeln!(o, "exclude = {}", toml_list(&dict_pages));
     write_search_ranges(&mut o, bundle);
+    write_families(&mut o, bundle);
     o
+}
+
+/// `[families]` の下書き。`<名前>_<語>.md` と `<名前>.md` が同じディレクトリにそろう組が 2 つ以上ある接尾辞を
+/// 根拠（組の数と例）つきで提案する。
+fn write_families(o: &mut String, bundle: &Bundle) {
+    let mut found: Vec<(String, usize, String)> = Vec::new();
+    for p in &bundle.pages {
+        let Some(stem) = p.rel.strip_suffix(".md") else {
+            continue;
+        };
+        let Some(i) = stem.rfind('_') else { continue };
+        let (base, suffix) = stem.split_at(i);
+        if suffix.len() <= 1 || base.is_empty() || base.ends_with('/') || suffix.contains('/') {
+            continue;
+        }
+        if bundle.page(&format!("{base}.md")).is_none() {
+            continue;
+        }
+        match found.iter_mut().find(|f| f.0 == suffix) {
+            Some(f) => f.1 += 1,
+            None => found.push((suffix.to_string(), 1, p.rel.clone())),
+        }
+    }
+    found.retain(|f| f.1 >= 2);
+    found.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let _ = writeln!(o);
+    let _ = writeln!(
+        o,
+        "# ページのまとまり（結論のページと経緯のページなど）。search は 1 つの主題として並べる"
+    );
+    let _ = writeln!(o, "# [families]");
+    if found.is_empty() {
+        let _ = writeln!(
+            o,
+            "# link_keys = [\"<代表のページから付随するページを指すキー>\"]"
+        );
+        let _ = writeln!(o, "# suffix    = [\"<付随するページの名前の接尾辞>\"]");
+        return;
+    }
+    for (s, n, ex) in &found {
+        let _ = writeln!(o, "# 根拠: {s} の組 {n}（例: {ex}）");
+    }
+    let names: Vec<String> = found.into_iter().map(|f| f.0).collect();
+    let _ = writeln!(o, "# suffix = {}", toml_list(&names));
 }
 
 fn write_table(o: &mut String, cols: &Columns, f: &Found, transcript_dirs: &[String]) {

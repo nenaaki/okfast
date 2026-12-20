@@ -15,6 +15,7 @@ use crate::aliases::Dictionary;
 use crate::bundle::{Bundle, Page};
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::families::Families;
 use crate::ranges::{self, RangeOptions};
 use crate::search::Query;
 use crate::selector::compile_glob;
@@ -286,6 +287,7 @@ pub fn evaluate(
     opt: &Options,
 ) -> Result<Vec<SetResult>> {
     let cfg = &config.search;
+    let fam = Families::new(bundle, &config.families);
     let base = RangeOptions {
         include_all: opt.include_all,
         short_max: config.aliases.matching.short_max,
@@ -325,7 +327,7 @@ pub fn evaluate(
                     };
                     let mut covered: HashSet<(&str, usize)> = HashSet::new();
                     for q in &parsed {
-                        let r = ranges::search_ranges(bundle, dict, q, cfg, &o)?;
+                        let r = ranges::search_ranges(bundle, dict, q, cfg, &fam, &o)?;
                         for rg in &r.ranges {
                             for n in rg.from..=rg.to {
                                 covered.insert((rg.rel, n));
@@ -334,7 +336,7 @@ pub fn evaluate(
                         // 主題のページの並びは上位の件数によらないので、最初の k で数える
                         if ki == 0 {
                             if let Some(t) = &it.topic {
-                                let order: Vec<&str> = r.topics.iter().map(|x| x.0).collect();
+                                let order: Vec<&str> = r.topics.iter().map(|x| x.rel).collect();
                                 topics.push((
                                     order.first() == Some(&t.as_str()),
                                     order.iter().take(2).any(|x| x == t),

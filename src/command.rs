@@ -5,6 +5,7 @@ use crate::bundle::Bundle;
 use crate::config::Config;
 use crate::dates;
 use crate::error::Result;
+use crate::families::Families;
 use crate::ranges::{self, Kind, RangeOptions};
 use crate::search::{self, Options, Query, Term};
 use crate::timeline;
@@ -815,7 +816,8 @@ fn search_ranges(
         sort_date: o.sort_date,
         paths: o.paths.clone(),
     };
-    let r = ranges::search_ranges(cx.bundle, dict, &q, cfg, &opt)?;
+    let fam = Families::new(cx.bundle, &cx.config.families);
+    let r = ranges::search_ranges(cx.bundle, dict, &q, cfg, &fam, &opt)?;
     let code = if r.ranges.is_empty() { 1 } else { 0 };
     let bodies = choose_bodies(&r.ranges, o.body, o.body_lines);
     let tl_max = o.timeline.unwrap_or(cfg.timeline.max);
@@ -837,9 +839,27 @@ fn search_ranges(
     }
     if !r.topics.is_empty() {
         const TOPICS: usize = 5;
-        let items: Vec<&str> = r.topics.iter().take(TOPICS).map(|t| t.0).collect();
-        let more = if r.topics.len() > TOPICS {
-            format!("（ほか {}）", r.topics.len() - TOPICS)
+        // 家族に付随するページは、代表のページに「＋」でつなぐ（枠は家族で 1 つ）
+        let mut items: Vec<String> = Vec::new();
+        let mut shown = 0;
+        for t in &r.topics {
+            let member = t.family.is_some_and(|f| f != t.rel);
+            if member {
+                if shown <= TOPICS {
+                    if let Some(last) = items.last_mut() {
+                        last.push_str(" ＋ ");
+                        last.push_str(t.rel);
+                    }
+                }
+                continue;
+            }
+            shown += 1;
+            if shown <= TOPICS {
+                items.push(t.rel.to_string());
+            }
+        }
+        let more = if shown > TOPICS {
+            format!("（ほか {}）", shown - TOPICS)
         } else {
             String::new()
         };
@@ -1235,6 +1255,7 @@ fn print_ranges_json(
     struct JTopic<'a> {
         rel: &'a str,
         topic: f64,
+        family: Option<&'a str>,
     }
     #[derive(Serialize)]
     struct JTerm<'a> {
@@ -1385,9 +1406,10 @@ fn print_ranges_json(
         topics: r
             .topics
             .iter()
-            .map(|&(rel, t)| JTopic {
-                rel,
-                topic: round(t),
+            .map(|t| JTopic {
+                rel: t.rel,
+                topic: round(t.share),
+                family: t.family,
             })
             .collect(),
         ranges,

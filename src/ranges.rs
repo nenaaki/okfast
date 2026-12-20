@@ -22,6 +22,7 @@ use crate::bundle::{Bundle, Page};
 use crate::config::{SearchConfig, SectionScore, TermFrequency, TopicIdf};
 use crate::dates::{self, Date};
 use crate::error::Result;
+use crate::families::Families;
 use crate::normalize::fold;
 use crate::search::{self, FileHits, LineHit, Options, Query};
 use crate::sections::heading_of;
@@ -160,8 +161,9 @@ pub struct RangeResult<'a> {
     pub lines_per_term: Vec<usize>,
     /// 主題のページ（当たったもの）。
     pub boosted: Vec<&'a str>,
-    /// 主題のページ（主題の度合いが 0 より大きい当たったページ）と度合い。度合いの高い順。
-    pub topics: Vec<(&'a str, f64)>,
+    /// 主題のページ（主題の度合いが 0 より大きい当たったページ）。度合いの高い順（家族に付随するページは
+    /// 代表のページのすぐ下）。
+    pub topics: Vec<Topic<'a>>,
     /// 検索したページ数。
     pub searched: usize,
     /// 除外したページ数。
@@ -175,6 +177,17 @@ impl RangeResult<'_> {
     pub fn total_ranges(&self) -> usize {
         self.ranges.iter().filter(|x| x.kind != Kind::Must).count() + self.rest.len()
     }
+}
+
+/// 主題のページ。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Topic<'a> {
+    /// ページの相対パス。
+    pub rel: &'a str,
+    /// 主題の度合い（0〜1）。家族の代表のページは家族の最大値。
+    pub share: f64,
+    /// 家族（`[families]`）に入っていれば代表のページの相対パス（代表のページ自身ならそのページ）。
+    pub family: Option<&'a str>,
 }
 
 /// 1 ページの点を付けた当たり。
@@ -198,6 +211,7 @@ pub fn search_ranges<'a>(
     dict: &Dictionary,
     q: &Query,
     cfg: &SearchConfig,
+    fam: &Families<'a>,
     opt: &RangeOptions,
 ) -> Result<RangeResult<'a>> {
     let exclude = compile_globset(&cfg.exclude)?;
@@ -312,6 +326,17 @@ pub fn search_ranges<'a>(
         }
     };
     let idf_sum: f64 = topic_idf.iter().sum();
+    // 家族の代表のページ（代表のページが検索の対象から外れていれば、付随するページは独り立ち）
+    let rep_of = |rel: &str| -> Option<&'a str> {
+        fam.rep_of(rel)
+            .filter(|r| !is_excluded(r) && bundle.page(r).is_some())
+    };
+    // 辞書の boost で指されたページか（家族の代表のページが指されたら、付随するページも）
+    let boosted_by = |boost: &[String], rel: &str| {
+        boost
+            .iter()
+            .any(|b| b == rel || rep_of(rel).is_some_and(|r| r == b))
+    };
     // 主題の度合い: topic_keys の値か辞書の boost に当たった語の重さの割合
     let share_of = |f: &FileHits<'a>| -> f64 {
         if idf_sum <= 0.0 {
@@ -319,11 +344,30 @@ pub fn search_ranges<'a>(
         }
         let got: f64 = (0..n_terms)
             .filter(|&t| {
-                f.topic_terms & (1 << t) != 0
-                    || q.terms[t].expansion.boost.iter().any(|b| b == f.rel)
+                f.topic_terms & (1 << t) != 0 || boosted_by(&q.terms[t].expansion.boost, f.rel)
             })
             .fold(0.0, |acc, t| acc + topic_idf[t]);
         got / idf_sum
+    };
+    let shares: Vec<f64> = kept.iter().map(|(f, _, _)| share_of(f)).collect();
+    // 家族の主題の度合い（家族の最大値）と当たった行の数（家族の合計）。代表のページの rel ごと
+    let mut family: HashMap<&'a str, (f64, usize)> = HashMap::new();
+    if !fam.is_empty() {
+        for ((f, hs, ex), &s) in kept.iter().zip(&shares) {
+            if *ex {
+                continue;
+            }
+            let key = rep_of(f.rel).unwrap_or(f.rel);
+            let e = family.entry(key).or_default();
+            e.0 = e.0.max(s);
+            e.1 += hs.len();
+        }
+    }
+    let family_share = |rel: &str, own: f64| -> f64 {
+        if rep_of(rel).is_some() {
+            return own;
+        }
+        family.get(rel).map_or(own, |e| e.0.max(own))
     };
 
     let (k1, b) = (cfg.sections.k1, cfg.sections.b);
@@ -331,11 +375,12 @@ pub fn search_ranges<'a>(
     let sources = cfg.recent.sources();
     let pages: Vec<PageHits<'a>> = kept
         .into_par_iter()
-        .map(|(f, hs, ex)| {
+        .zip(shares)
+        .map(|((f, hs, ex), own)| {
             let page = f.page;
             let ix = page.text_index();
             let first = page.body_line();
-            let share = share_of(f);
+            let share = if ex { own } else { family_share(f.rel, own) };
             let mult = 1.0 + share;
             let line_dates = (!sources.is_empty())
                 .then(|| dates::cached_line_dates(page, &sources, &cfg.recent.table_columns));
@@ -373,7 +418,10 @@ pub fn search_ranges<'a>(
             PageHits {
                 rel: f.rel,
                 page,
-                boosted: f.boosted,
+                boosted: f.boosted
+                    || q.terms
+                        .iter()
+                        .any(|t| boosted_by(&t.expansion.boost, f.rel)),
                 share,
                 hits,
                 per_term,
@@ -404,18 +452,56 @@ pub fn search_ranges<'a>(
         .map(|w| fold(w))
         .filter(|w| !w.is_empty())
         .collect();
+    // 当たりのない代表のページ（付随するページだけが当たった家族）
+    let stubs: Vec<PageHits<'a>> = {
+        let mut v: Vec<(&'a str, f64)> = family
+            .iter()
+            .filter(|&(rel, e)| e.0 > 0.0 && !pages.iter().any(|p| p.rel == *rel))
+            .map(|(&rel, e)| (rel, e.0))
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(b.0));
+        v.into_iter()
+            .filter_map(|(rel, share)| {
+                let page = bundle.page(rel)?;
+                Some(PageHits {
+                    rel: page.rel.as_str(),
+                    page,
+                    boosted: false,
+                    share,
+                    hits: Vec::new(),
+                    per_term: Vec::new(),
+                    dates: None,
+                    excluded: false,
+                })
+            })
+            .collect()
+    };
+    // 主題のページの並び: 家族の度合い → 家族の当たった行の数 → 代表のページ → 付随するページ（代表の下）
+    let family_key = |p: &PageHits<'a>| -> (&'a str, f64, usize) {
+        let key = rep_of(p.rel).unwrap_or(p.rel);
+        let (s, n) = family.get(key).copied().unwrap_or((p.share, p.hits.len()));
+        (key, s, n)
+    };
     let mut topics: Vec<&PageHits<'a>> = pages
         .iter()
+        .chain(&stubs)
         .filter(|p| !p.excluded && p.share > 0.0)
         .collect();
     topics.sort_by(|a, b| {
-        b.share
-            .total_cmp(&a.share)
+        let (ka, sa, na) = family_key(a);
+        let (kb, sb, nb) = family_key(b);
+        sb.total_cmp(&sa)
+            .then(nb.cmp(&na))
+            .then(ka.cmp(kb))
+            .then((a.rel != ka).cmp(&(b.rel != kb)))
+            .then(b.share.total_cmp(&a.share))
             .then(b.hits.len().cmp(&a.hits.len()))
             .then(a.rel.cmp(b.rel))
     });
     if !words.is_empty() && cfg.must_read.topics > 0 {
-        for p in topics.iter().take(cfg.must_read.topics) {
+        // 付随するページは枠を使わない
+        let reps = topics.iter().filter(|p| rep_of(p.rel).is_none());
+        for p in reps.take(cfg.must_read.topics) {
             let o = p.page.outline();
             for s in &o.sections {
                 let Some(h) = s.heading else { continue };
@@ -570,7 +656,14 @@ pub fn search_ranges<'a>(
             .filter(|p| !p.excluded && p.boosted)
             .map(|p| p.rel)
             .collect(),
-        topics: topics.iter().map(|p| (p.rel, p.share)).collect(),
+        topics: topics
+            .iter()
+            .map(|p| Topic {
+                rel: p.rel,
+                share: p.share,
+                family: rep_of(p.rel).or_else(|| fam.family_of(p.rel).filter(|r| *r == p.rel)),
+            })
+            .collect(),
         searched,
         excluded,
         dated: !sources.is_empty(),
