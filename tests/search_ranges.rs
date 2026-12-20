@@ -1641,3 +1641,82 @@ fn open_issues_join_the_must_read_ranges() {
     assert_eq!(must(&v).len(), 2, "{v}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn same_text_ranges_are_merged() {
+    // 一覧の行と決定のページに同じ文。ほかに別の答えのページが 2 つ
+    let list = "---\ntype: Index\ntitle: 決定の一覧\n---\n# 決定の一覧\n\n| 日付 | 決定 | 場 | ページ |\n|---|---|---|---|\n| 05-29 | 価格の上限を 1 万円に決めた | 定例 | [DEC-1](/decisions/dec-1.md) |\n| 06-05 | 納期を 3 か月に決めた | 定例 | [DEC-2](/decisions/dec-2.md) |\n";
+    let dec1 = "---\ntype: Decision\ntitle: 上限の決定\n---\n# 上限の決定\n\n## 決定\n価格の上限を 1 万円に決めた。\n";
+    let dec2 = "---\ntype: Decision\ntitle: 納期の決定\n---\n# 納期の決定\n\n## 決定\n納期を 3 か月に決めた。\n";
+    let note = "---\ntype: Note\ntitle: メモ\n---\n# メモ\n\n## 書き方\n金額の欄には、価格を税込みで書くことにしている（見積もりの書き方の決まりの一部として、別の資料にも書いてある）。\n";
+    let root = bundle_dir(
+        "sametext",
+        &[
+            ("decisions/list.md", list),
+            ("decisions/dec-1.md", dec1),
+            ("decisions/dec-2.md", dec2),
+            ("notes/memo.md", note),
+        ],
+    );
+    let rels = |v: &Value| -> Vec<String> {
+        v["ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| format!("{}:{}", r["rel"].as_str().unwrap(), r["from"]))
+            .collect()
+    };
+    let top2 = SearchOptions {
+        top: 2,
+        recent: Some(0),
+        ..SearchOptions::default()
+    };
+    // まとめなければ、同じ文の 2 範囲が上位 2 件を占める
+    let off = "[search.sections]\nmerge_same = false\n";
+    let v = json(&root, off, &["価格"], top2.clone());
+    let o = rels(&v);
+    assert_eq!(o.len(), 2, "{v}");
+    assert!(!o.iter().any(|x| x.starts_with("notes/memo.md")), "{v}");
+    // 既定はまとめる。上位 2 件に別の答え（メモ）が入り、まとめた範囲は also に
+    let v = json(&root, "", &["価格"], top2.clone());
+    let o = rels(&v);
+    assert!(o.iter().any(|x| x.starts_with("notes/memo.md")), "{v}");
+    let also: Vec<&Value> = v["ranges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|r| r["also"].as_array().unwrap())
+        .collect();
+    assert_eq!(also.len(), 1, "{v}");
+    let (_, out) = run(&root, "", &["価格"], top2.clone());
+    assert!(out.contains("  ＝ 同じ文: "), "{out}");
+
+    // 作られたページ: 一覧の行は、リンク先の決定のページの範囲に置き換える
+    let derived = "[search.derived]\npages = [{ path = \"decisions/list.md\", link_column = 4 }]\n";
+    let v = json(&root, derived, &["価格"], SearchOptions::default());
+    assert!(
+        v["ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["rel"] != "decisions/list.md"),
+        "{v}"
+    );
+    let dec = v["ranges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["rel"] == "decisions/dec-1.md")
+        .unwrap();
+    assert_eq!(
+        dec["also"],
+        serde_json::json!(["decisions/list.md:9-9"]),
+        "{v}"
+    );
+    // 元のページに当たりがなくても（語が一覧の行だけにある）、冒頭を範囲にする
+    let v = json(&root, derived, &["06-05"], SearchOptions::default());
+    let r0 = &v["ranges"][0];
+    assert_eq!(r0["rel"], "decisions/dec-2.md", "{v}");
+    assert_eq!(r0["also"], serde_json::json!(["decisions/list.md:10-10"]));
+    let _ = std::fs::remove_dir_all(&root);
+}

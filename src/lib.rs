@@ -22,6 +22,7 @@ pub mod command;
 pub mod config;
 pub mod daemon;
 pub mod dates;
+pub mod dedupe;
 pub mod drift;
 pub mod error;
 pub mod eval;

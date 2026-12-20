@@ -711,6 +711,7 @@ fn check_search_ranges(bundle: &Bundle, config: &Config, report: &mut Report) ->
     }
 
     check_status(bundle, config, report);
+    check_derived(bundle, config, report)?;
 
     if !must.headings.is_empty() || !must.pages.is_empty() || must.open_issues.is_some() {
         let mut s = SectionBuilder::new("[search.must_read]");
@@ -949,6 +950,68 @@ fn check_search_ranges(bundle: &Bundle, config: &Config, report: &mut Report) ->
 }
 
 /// `[drift]`（既定から変えたときだけ）。
+/// `[search.derived]`: 宣言に当たるページと、元のページへのリンクのある表の行の数。
+fn check_derived(bundle: &Bundle, config: &Config, report: &mut Report) -> Result<()> {
+    let d = &config.search.derived;
+    if d.pages.is_empty() {
+        return Ok(());
+    }
+    let mut s = SectionBuilder::new("[search.derived]");
+    for dp in &d.pages {
+        let g = compile_glob(&dp.path)?.compile_matcher();
+        let hit: Vec<&crate::bundle::Page> = bundle
+            .pages
+            .iter()
+            .map(|p| &**p)
+            .filter(|p| g.is_match(&p.rel))
+            .collect();
+        if hit.is_empty() {
+            s.warn(format!("path「{}」に当たるページがない", dp.path));
+            continue;
+        }
+        let (mut rows, mut linked, mut broken) = (0, 0, Vec::new());
+        for p in &hit {
+            for (no, line) in p.body_lines() {
+                let t = line.trim();
+                if !t.starts_with('|') {
+                    continue;
+                }
+                let cells = crate::markdown::split_row(t);
+                let Some(cell) = cells.get(dp.link_column - 1) else {
+                    continue;
+                };
+                if !cell.contains("](") {
+                    continue;
+                }
+                rows += 1;
+                match crate::markdown::link_targets(cell, &p.rel).first() {
+                    Some(t) if bundle.page(t).is_some() => linked += 1,
+                    _ => broken.push(format!("{}:{no}", p.rel)),
+                }
+            }
+        }
+        if rows == 0 {
+            s.warn(format!(
+                "path「{}」: {} 列めにリンクのある表の行がない",
+                dp.path, dp.link_column
+            ));
+        } else {
+            s.info(format!(
+                "path「{}」: {} ページ・{} 列めにリンクのある行 {}（元のページに解決できたもの {linked}）",
+                dp.path,
+                hit.len(),
+                dp.link_column,
+                rows
+            ));
+        }
+        if !broken.is_empty() {
+            s.warn(format!("元のページに解決できない行: {}", list(&broken)));
+        }
+    }
+    report.sections.push(s.0);
+    Ok(())
+}
+
 /// ページの状態（OKF 0.3 §5.4）: deprecated・一覧にない status のページの数と、たどれない superseded_by。
 fn check_status(bundle: &Bundle, config: &Config, report: &mut Report) {
     use crate::status::{Status, replacement};
