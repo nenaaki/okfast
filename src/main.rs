@@ -121,6 +121,39 @@ enum Command {
         #[arg(long, value_name = "N")]
         timeline: Option<usize>,
     },
+    /// 正解のファイルで、検索だけの評価を流す。各問いを search と同じ条件で流し、上位 k 件の範囲に正解の行が
+    /// 入った数・読む行の数・主題のページの 1 位と上位 2 件が正解のページだった回数を数える（書式は docs/eval.md）。
+    Eval {
+        /// 正解のファイル（JSON）。
+        gold: PathBuf,
+        /// 数える上位の件数（search の --top。カンマ区切り。既定 5,10,20）。
+        #[arg(long = "k", value_name = "N,...", value_delimiter = ',')]
+        ks: Vec<usize>,
+        /// 1 ページから出す範囲の数の上限（search の --per-page）。
+        #[arg(long, value_name = "N")]
+        per_page: Option<usize>,
+        /// 新しい記録の範囲の数（search の --recent）。
+        #[arg(long, value_name = "N")]
+        recent: Option<usize>,
+        /// 設定の exclude を無視してすべてのページを探す（search の --all）。
+        #[arg(long)]
+        all: bool,
+        /// この glob に当たるページだけを探す（search の --path）。
+        #[arg(long = "path", value_name = "GLOB")]
+        paths: Vec<String>,
+        /// 辞書で言い換えない（search の --no-aliases）。
+        #[arg(long)]
+        no_aliases: bool,
+        /// 拾えなかった事実の id と、主題のページが上位 2 件に入らなかった問いを出す。
+        #[arg(long)]
+        detail: bool,
+        /// 結果を 1 行の JSON で出す（プログラム用）。
+        #[arg(long)]
+        json: bool,
+        /// この設定ファイルでも同じ正解で流し、今の設定と並べる。
+        #[arg(long, value_name = "CONFIG")]
+        compare: Option<PathBuf>,
+    },
     /// stale_after（OKF 0.3 §5.5）を過ぎたページを探す。stale は「もう一度確かめる」の意味で、誤りではない。
     /// 読めない stale_after は書式の誤りとして出す（新しいものとしては扱わない）。
     Stale {
@@ -312,6 +345,40 @@ fn run(cli: Cli) -> okfast::Result<ExitCode> {
             terms: terms.clone(),
             json: *json,
         },
+        Command::Eval {
+            gold,
+            ks,
+            per_page,
+            recent,
+            all,
+            paths,
+            no_aliases,
+            detail,
+            json,
+            compare,
+        } => {
+            // 常駐プロセスは別のディレクトリで動くので、絶対パスにして渡す
+            let abs = |p: &PathBuf| {
+                std::path::absolute(p)
+                    .unwrap_or_else(|_| p.clone())
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            command::Command::Eval {
+                opts: command::EvalOptions {
+                    gold: abs(gold),
+                    ks: ks.clone(),
+                    per_page: *per_page,
+                    recent: *recent,
+                    all: *all,
+                    paths: paths.clone(),
+                    no_aliases: *no_aliases,
+                    detail: *detail,
+                    json: *json,
+                    compare: compare.as_ref().map(abs),
+                },
+            }
+        }
         Command::Stale {
             all,
             json,

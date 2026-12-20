@@ -3,12 +3,14 @@
 //! 1 回の接続で、要求を 1 つ送り、応答を 1 つ受け取る。
 //! どちらも「長さ（u32 LE）＋中身」の 1 フレーム。中身の文字列・バイト列も「長さ（u32 LE）＋バイト」。
 
-use crate::command::{Command, DriftOptions, GrepOptions, SearchOptions, StaleOptions};
+use crate::command::{
+    Command, DriftOptions, EvalOptions, GrepOptions, SearchOptions, StaleOptions,
+};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// 形式の版。変えたら上げる。
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 const MAGIC_REQ: &[u8; 4] = b"OKFQ";
 const MAGIC_RES: &[u8; 4] = b"OKFR";
 /// 1 フレームの上限（壊れた入力で大きなメモリを取らないため）。
@@ -251,6 +253,34 @@ impl Request {
                             }
                         }
                     }
+                    Command::Eval { opts } => {
+                        e.u8(5);
+                        e.str(&opts.gold);
+                        e.u32(u32::try_from(opts.ks.len()).unwrap_or(u32::MAX));
+                        for k in &opts.ks {
+                            e.u32(u32::try_from(*k).unwrap_or(u32::MAX));
+                        }
+                        for v in [opts.per_page, opts.recent] {
+                            match v {
+                                None => e.u8(0),
+                                Some(n) => {
+                                    e.u8(1);
+                                    e.u32(u32::try_from(n).unwrap_or(u32::MAX));
+                                }
+                            }
+                        }
+                        for b in [opts.all, opts.no_aliases, opts.detail, opts.json] {
+                            e.u8(u8::from(b));
+                        }
+                        e.strs(&opts.paths);
+                        match &opts.compare {
+                            None => e.u8(0),
+                            Some(s) => {
+                                e.u8(1);
+                                e.str(s);
+                            }
+                        }
+                    }
                     Command::Stale { opts } => {
                         e.u8(4);
                         e.u8(u8::from(opts.all));
@@ -355,6 +385,38 @@ impl Request {
                             },
                         },
                     },
+                    5 => {
+                        let gold = d.str()?;
+                        let n = d.u32()? as usize;
+                        let ks = (0..n)
+                            .map(|_| d.u32().map(|k| k as usize))
+                            .collect::<io::Result<Vec<_>>>()?;
+                        let mut opt = || -> io::Result<Option<usize>> {
+                            Ok(match d.u8()? {
+                                0 => None,
+                                _ => Some(d.u32()? as usize),
+                            })
+                        };
+                        let per_page = opt()?;
+                        let recent = opt()?;
+                        Command::Eval {
+                            opts: EvalOptions {
+                                gold,
+                                ks,
+                                per_page,
+                                recent,
+                                all: d.bool()?,
+                                no_aliases: d.bool()?,
+                                detail: d.bool()?,
+                                json: d.bool()?,
+                                paths: d.strs()?,
+                                compare: match d.u8()? {
+                                    0 => None,
+                                    _ => Some(d.str()?),
+                                },
+                            },
+                        }
+                    }
                     4 => Command::Stale {
                         opts: StaleOptions {
                             all: d.bool()?,
@@ -567,6 +629,39 @@ mod tests {
                     stats: false,
                     command: Box::new(Command::Stale {
                         opts: StaleOptions::default(),
+                    }),
+                },
+            },
+            Request {
+                build_id: "e".into(),
+                body: RequestBody::Run {
+                    root: PathBuf::from("r"),
+                    config: None,
+                    stats: false,
+                    command: Box::new(Command::Eval {
+                        opts: EvalOptions {
+                            gold: "C:/g.json".into(),
+                            ks: vec![5, 10],
+                            per_page: Some(0),
+                            recent: None,
+                            all: true,
+                            paths: vec!["a/**".into()],
+                            no_aliases: false,
+                            detail: true,
+                            json: false,
+                            compare: Some("C:/b.toml".into()),
+                        },
+                    }),
+                },
+            },
+            Request {
+                build_id: "f".into(),
+                body: RequestBody::Run {
+                    root: PathBuf::from("r"),
+                    config: None,
+                    stats: false,
+                    command: Box::new(Command::Eval {
+                        opts: EvalOptions::default(),
                     }),
                 },
             },

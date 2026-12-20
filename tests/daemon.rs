@@ -107,6 +107,49 @@ fn daemon_matches_local_and_sees_changes() {
     assert!(err.contains("常駐プロセスで実行"), "{err}");
     assert_eq!(stdout(&via), stdout(&local));
     assert_eq!(via.status.code(), local.status.code());
+
+    // eval: 正解のファイルはバンドルの外に置き、パスは常駐プロセスに絶対パスで渡す
+    let gold = env.root.parent().unwrap().join("gold.json");
+    std::fs::write(
+        &gold,
+        r#"{"items":[{"id":"A","queries":[["Widget Pro"]],"alias_queries":[["WP"]],
+            "facts":[{"m":1,"page":"notes/widget.md|notes/other.md","re":"概要|全角"}]}]}"#,
+    )
+    .unwrap();
+    let gold = gold.to_string_lossy().into_owned();
+    for args in [
+        vec!["eval", gold.as_str()],
+        vec![
+            "eval",
+            "--k",
+            "1,2",
+            "--detail",
+            "--per-page",
+            "0",
+            gold.as_str(),
+        ],
+        vec!["eval", "--json", "--all", gold.as_str()],
+    ] {
+        let mut no = vec!["--no-daemon"];
+        no.extend_from_slice(&args);
+        let a = env.okfast_with(
+            &{
+                let mut v = vec!["--stats"];
+                v.extend_from_slice(&args);
+                v
+            },
+            &[],
+        );
+        let b = env.okfast(&no);
+        assert!(
+            String::from_utf8_lossy(&a.stderr).contains("常駐プロセスで実行"),
+            "{args:?}"
+        );
+        assert_eq!(stdout(&a), stdout(&b), "{args:?}");
+        assert_eq!(a.status.code(), Some(0), "{args:?}");
+    }
+    assert!(stdout(&env.okfast(&["eval", &gold])).contains("## alias_queries（1 問・正解 1 件）"));
+
     for args in [
         &["aliases", "WP"][..],
         &["aliases", "--json", "ウィジェットプロ"],
@@ -225,7 +268,7 @@ fn drift_via_daemon_matches_local() {
             "30d",
             "--json",
         ],
-        &["stale", "--path", "notes/**", "--all"],
+        &["stale", "--path", "notes/**", "--all", "--at", "2026-12-01"],
     ] {
         let mut no = vec!["--no-daemon"];
         no.extend_from_slice(args);
