@@ -141,6 +141,14 @@ pub struct SearchOptions {
     pub body_lines: usize,
     /// 時系列の一覧に出す行の数（`None` は設定の `[search.timeline] max`。0 は出さない）。
     pub timeline: Option<usize>,
+    /// 時系列の一覧で、変更のつながりに先に使う行数の合計（`None` は設定の `[search.timeline] chain_rows`）。
+    pub timeline_chain: Option<crate::config::Limit>,
+    /// 変更のつながり 1 つから出す行数（`None` は設定の `chain_depth`）。
+    pub timeline_depth: Option<crate::config::Limit>,
+    /// 変更のつながりの行を取る端（`None` は設定の `chain_from`）。
+    pub timeline_from: Option<crate::config::ChainFrom>,
+    /// 一覧の並び（`None` は設定の `order`）。
+    pub timeline_order: Option<crate::config::Order>,
 }
 
 impl SearchOptions {
@@ -167,6 +175,10 @@ impl Default for SearchOptions {
             body: 0,
             body_lines: Self::BODY_LINES,
             timeline: None,
+            timeline_chain: None,
+            timeline_depth: None,
+            timeline_from: None,
+            timeline_order: None,
         }
     }
 }
@@ -823,8 +835,15 @@ fn search_ranges(
     let r = ranges::search_ranges(cx.bundle, dict, &q, cfg, &fam, &opt)?;
     let code = if r.ranges.is_empty() { 1 } else { 0 };
     let bodies = choose_bodies(&r.ranges, o.body, o.body_lines);
-    let tl_max = o.timeline.unwrap_or(cfg.timeline.max);
-    let tl = timeline::timeline(&r, cx.bundle, cfg, tl_max);
+    let base = timeline::View::new(&cfg.timeline);
+    let view = timeline::View {
+        max: o.timeline.unwrap_or(base.max),
+        chain_rows: o.timeline_chain.unwrap_or(base.chain_rows),
+        depth: o.timeline_depth.unwrap_or(base.depth),
+        from: o.timeline_from.unwrap_or(base.from),
+        order: o.timeline_order.unwrap_or(base.order),
+    };
+    let tl = timeline::timeline(&r, cx.bundle, cfg, &view);
     let follows: Vec<Option<Follow<'_>>> = r
         .ranges
         .iter()
@@ -988,7 +1007,14 @@ fn search_ranges(
         }
     }
     if !tl.is_empty() {
-        let _ = writeln!(out, "## 時系列（返した範囲の日付つきの行。新しい順）");
+        let order = match view.order {
+            crate::config::Order::Desc => "新しい順",
+            crate::config::Order::Asc => "古い順",
+        };
+        let _ = writeln!(
+            out,
+            "## 時系列（返した範囲の日付つきの行と、変更のつながりの行。{order}）"
+        );
         for e in &tl {
             print_timeline_entry(e, out);
         }

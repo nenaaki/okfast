@@ -589,6 +589,124 @@ pub struct TimelineConfig {
     /// 前の行が一覧にも返した範囲にもなければ、一覧に足す。
     #[serde(default = "default_true")]
     pub back: bool,
+    /// 一覧を `max` 行に切るとき、変更のつながり（変更の印の行・その変更先の行・前の行）に先に使う行数の
+    /// 合計（数か `"all"`。0 なら日付の順だけで切る）。
+    #[serde(default = "default_chain_rows")]
+    pub chain_rows: Limit,
+    /// 変更のつながり 1 つから出す行数（数か `"all"`。1 なら `chain_from` の端の 1 行だけ）。
+    #[serde(default)]
+    pub chain_depth: Limit,
+    /// 変更のつながりの行を、どちらの端から取るか（`latest`: 最新の結論から、`earliest`: 最初の結論から）。
+    #[serde(default)]
+    pub chain_from: ChainFrom,
+    /// 一覧の並び（`desc`: 新しい順、`asc`: 古い順）。
+    #[serde(default)]
+    pub order: Order,
+}
+
+fn default_chain_rows() -> Limit {
+    Limit::Rows(10)
+}
+
+/// 行数の上限（数か `"all"`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Limit {
+    /// この行数まで。
+    Rows(usize),
+    /// 上限なし。
+    #[default]
+    All,
+}
+
+impl Limit {
+    /// 行数（`All` は `usize::MAX`）。
+    pub fn get(self) -> usize {
+        match self {
+            Limit::Rows(n) => n,
+            Limit::All => usize::MAX,
+        }
+    }
+}
+
+impl std::str::FromStr for Limit {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("all") {
+            return Ok(Limit::All);
+        }
+        s.parse()
+            .map(Limit::Rows)
+            .map_err(|_| format!("「{s}」は 0 以上の数か all"))
+    }
+}
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Limit::Rows(n) => write!(f, "{n}"),
+            Limit::All => f.write_str("all"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Limit {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Rows(usize),
+            Text(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Rows(n) => Ok(Limit::Rows(n)),
+            Raw::Text(s) => s.parse().map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+/// 一覧の並び。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Order {
+    /// 新しい順。
+    #[default]
+    Desc,
+    /// 古い順。
+    Asc,
+}
+
+impl std::str::FromStr for Order {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s.trim() {
+            "desc" => Ok(Order::Desc),
+            "asc" => Ok(Order::Asc),
+            _ => Err(format!("「{s}」は desc か asc")),
+        }
+    }
+}
+
+/// 変更のつながりの行を取る端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChainFrom {
+    /// 最新の結論の側から。
+    #[default]
+    Latest,
+    /// 最初の結論の側から。
+    Earliest,
+}
+
+impl std::str::FromStr for ChainFrom {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        match s.trim() {
+            "latest" => Ok(ChainFrom::Latest),
+            "earliest" => Ok(ChainFrom::Earliest),
+            _ => Err(format!("「{s}」は latest か earliest")),
+        }
+    }
 }
 
 impl Default for TimelineConfig {
@@ -601,6 +719,10 @@ impl Default for TimelineConfig {
             hits_only: true,
             chain_max: default_chain_max(),
             back: true,
+            chain_rows: default_chain_rows(),
+            chain_depth: Limit::All,
+            chain_from: ChainFrom::Latest,
+            order: Order::Desc,
         }
     }
 }

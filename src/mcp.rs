@@ -154,6 +154,10 @@ fn tools(root: &str) -> Value {
                     "body": {"type": "integer", "minimum": 0, "description": "必ず読む範囲と、関連度の上位のこの数の範囲の本文（行番号つき）を返す（既定 0 は返さない）。返した範囲は Read しなくてよい"},
                     "body_lines": {"type": "integer", "minimum": 0, "description": format!("返す本文の合計行数の上限（既定 {}）。超えた範囲から下は抜粋だけ（Read で読む）", SearchOptions::BODY_LINES)},
                     "timeline": {"type": "integer", "minimum": 0, "description": "返した範囲の日付つきの行の時系列の一覧に出す行の数（既定は設定の [search.timeline] max。0 は出さない）"},
+                    "timeline_chain": {"type": ["integer", "string"], "description": "時系列の一覧で、変更のつながり（変更の印の行・その変更先の行・前の行）に先に使う行数の合計。数か \"all\"（既定は設定の [search.timeline] chain_rows、ふつう 10）。結論の移り変わりを聞かれたら増やすか all、新しい記録を広く見たいなら 0"},
+                    "timeline_depth": {"type": ["integer", "string"], "description": "変更のつながり 1 つから出す行数。数か \"all\"（既定は設定の chain_depth、ふつう all）。「今どうなっている？」には 1（最新の結論だけ。前の行は ← 前 の印で分かる）、「〜って決まってたよね？」「いつ・どう変わった？」には all"},
+                    "timeline_from": {"type": "string", "enum": ["latest", "earliest"], "description": "変更のつながりの行をどちらの端から取るか（既定は latest＝最新の結論から）。最初にどう決まったかを聞かれたら earliest"},
+                    "timeline_order": {"type": "string", "enum": ["desc", "asc"], "description": "時系列の一覧の並び（既定は desc＝新しい順）。経緯を時間の順に説明するときは asc"},
                     "no_aliases": {"type": "boolean", "description": "辞書で言い換えない"}
                 },
                 "required": ["terms"]
@@ -320,6 +324,36 @@ fn search_options(args: &Value) -> Result<SearchOptions, (i64, String)> {
         Some("date") => true,
         Some(s) => return Err((-32602, format!("sort は relevance か date（「{s}」）"))),
     };
+    // 数か "all"
+    let limit = |k: &str| -> Result<Option<crate::config::Limit>, (i64, String)> {
+        match args.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => s
+                .parse()
+                .map(Some)
+                .map_err(|e| (-32602, format!("{k}: {e}"))),
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .map(|n| Some(crate::config::Limit::Rows(n)))
+                .ok_or((-32602, format!("{k} は 0 以上の整数か \"all\""))),
+        }
+    };
+    let parsed = |k: &str| -> Result<Option<String>, (i64, String)> { text(k) };
+    let timeline_from = match parsed("timeline_from")? {
+        None => None,
+        Some(s) => Some(
+            s.parse()
+                .map_err(|e| (-32602, format!("timeline_from: {e}")))?,
+        ),
+    };
+    let timeline_order = match parsed("timeline_order")? {
+        None => None,
+        Some(s) => Some(
+            s.parse()
+                .map_err(|e| (-32602, format!("timeline_order: {e}")))?,
+        ),
+    };
     Ok(SearchOptions {
         no_aliases: flag("no_aliases"),
         all: flag("all"),
@@ -332,6 +366,10 @@ fn search_options(args: &Value) -> Result<SearchOptions, (i64, String)> {
         body: num("body")?.unwrap_or(0),
         body_lines: num("body_lines")?.unwrap_or(SearchOptions::BODY_LINES),
         timeline: num("timeline")?,
+        timeline_chain: limit("timeline_chain")?,
+        timeline_depth: limit("timeline_depth")?,
+        timeline_from,
+        timeline_order,
         paths: paths(args)?,
     })
 }

@@ -950,7 +950,8 @@ fn timeline_lists_dated_lines_of_returned_ranges() {
         })
         .collect();
     // ファイル上の行: records.md 5 見出し / 8 10/1 / 9 10/15 / 10 11/20 / 11 11/21、m.md 4 見出し / 5 本文
-    // 既定では語に当たった行だけ。ただし変更の印のある行（8）は当たっていなくても出す。語のない 10 は出さない
+    // 既定では語に当たった行だけ。ただし変更のつながりの行（印の行 8 とその変更先 10）は当たっていなくても
+    // 出す。語のない 9 は出さない
     assert_eq!(
         rows,
         vec![
@@ -960,24 +961,30 @@ fn timeline_lists_dated_lines_of_returned_ranges() {
                 11,
                 "decision".into()
             ),
+            (
+                "2026-11-20".into(),
+                "records.md".into(),
+                10,
+                "conclusion".into()
+            ),
             ("2026-10-01".into(), "records.md".into(), 8, Value::Null),
             ("2026-09-01".into(), "m.md".into(), 5, "decision".into()),
         ]
     );
     // 変更の印は、変更先の日付の行を指す（印の行には種類がないので、種類の付いた行）。変更先は一覧に
     // 出さない行（語に当たっていない行）からも探す
-    assert_eq!(tl[1]["superseded"], true);
+    assert_eq!(tl[2]["superseded"], true);
     assert_eq!(
-        tl[1]["superseded_by"],
+        tl[2]["superseded_by"],
         serde_json::json!({"date": "2026-11-20", "rel": "records.md", "line": 10})
     );
     assert_eq!(
-        tl[1]["chain"],
+        tl[2]["chain"],
         serde_json::json!([{"date": "2026-11-20", "rel": "records.md", "line": 10}])
     );
-    assert_eq!(tl[1]["chain_end"], "latest");
+    assert_eq!(tl[2]["chain_end"], "latest");
     assert_eq!(
-        tl[1]["latest"],
+        tl[2]["latest"],
         serde_json::json!({"date": "2026-11-20", "rel": "records.md", "line": 10, "kind": "conclusion", "text": "| 11/20 | 【結論】5% 上げる |"})
     );
     assert_eq!(tl[0]["superseded"], false);
@@ -989,7 +996,7 @@ fn timeline_lists_dated_lines_of_returned_ranges() {
     let (_, text) = run(&root, TIMELINE_CFG, &["価格"], opts.clone());
     assert!(
         text.contains(
-            "## 時系列（返した範囲の日付つきの行。新しい順）\n2026-11-21｜records.md:11｜decision｜| 11/21 | 【決定】価格の告知は 12 月 |\n"
+            "## 時系列（返した範囲の日付つきの行と、変更のつながりの行。新しい順）\n2026-11-21｜records.md:11｜decision｜| 11/21 | 【決定】価格の告知は 12 月 |\n"
         ),
         "{text}"
     );
