@@ -57,6 +57,26 @@ fn main() {
     let (ranges_t, rr) = best(5, || {
         search_ranges(&bundle, &dict, &q, &cfg.search, &fam, &ropt).unwrap()
     });
+    // 節の見出しの一覧（設定の [search.outline]）と、主題のページの並びの内訳を付けたとき
+    let outline = if cfg.search.outline.enabled {
+        cfg.search.outline.max
+    } else {
+        0
+    };
+    let (outline_t, ro) = best(5, || {
+        let o = RangeOptions {
+            outline,
+            ..ropt.clone()
+        };
+        search_ranges(&bundle, &dict, &q, &cfg.search, &fam, &o).unwrap()
+    });
+    let (explain_t, _) = best(5, || {
+        let o = RangeOptions {
+            explain: true,
+            ..ropt.clone()
+        };
+        search_ranges(&bundle, &dict, &q, &cfg.search, &fam, &o).unwrap()
+    });
     let (timeline_t, tl) = best(5, || {
         okfast::timeline::timeline(
             &rr,
@@ -97,6 +117,11 @@ fn main() {
         index_bytes as f64 / 1e6
     );
     println!("search_ranges ({} ranges)  {ranges_t:?}", rr.total_ranges());
+    println!(
+        "search_ranges + outline ({} pages)  {outline_t:?}",
+        ro.outline.len()
+    );
+    println!("search_ranges + explain  {explain_t:?}");
     println!(
         "timeline ({} rows, {marked} superseded)  {timeline_t:?}",
         tl.len()

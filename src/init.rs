@@ -762,6 +762,53 @@ fn write_search_ranges(o: &mut String, bundle: &Bundle) {
         "# pages = [{{ path = \"<一覧のページ>\", link_column = <元のページへのリンクの列（1 から）> }}]"
     );
     let _ = writeln!(o);
+    // ページの種類ごとの重み: type ごとのページの数を根拠に出す（どれを下げるかは利用者が決める）
+    let mut types: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for p in &bundle.pages {
+        if let Some(t) = p.frontmatter().okf_type() {
+            *types.entry(t.to_string()).or_default() += 1;
+        }
+    }
+    let mut types: Vec<(String, usize)> = types.into_iter().collect();
+    types.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let _ = writeln!(
+        o,
+        "# 主題のページの並びで、ページの種類ごとに度合い（share）に掛ける重み。会議の記録などがまとめのページより上に"
+    );
+    let _ = writeln!(
+        o,
+        "# 来るときに下げる。並びと必ず読む範囲にだけ効き、行の点は変えない（効き方は okfast search --explain で見る）"
+    );
+    if !types.is_empty() {
+        let shown: Vec<String> = types
+            .iter()
+            .take(8)
+            .map(|(t, n)| format!("{t} {n}"))
+            .collect();
+        let _ = writeln!(o, "# 根拠: type ごとのページの数: {}", shown.join("・"));
+    }
+    let _ = writeln!(o, "# [search.topic]");
+    let _ = writeln!(
+        o,
+        "# weights = [{{ pages = {{ type = \"<type>\" }}, weight = 0.5 }}, {{ pages = {{ path = \"<glob>\" }}, weight = 0.7 }}]"
+    );
+    let _ = writeln!(o);
+    let _ = writeln!(
+        o,
+        "# 当たった節の多い主題のページ（日付ごとの節が並ぶ経緯のページなど）の、当たった節の見出しの一覧。既定のままでよい"
+    );
+    let _ = writeln!(o, "# [search.outline]");
+    let _ = writeln!(o, "# enabled      = true");
+    let _ = writeln!(
+        o,
+        "# topics       = 1    # 対象の主題のページの数（家族は 1 つと数える）"
+    );
+    let _ = writeln!(
+        o,
+        "# min_sections = 8    # 一覧を出す、当たった節の数の下限"
+    );
+    let _ = writeln!(o, "# max          = 30   # 1 ページの一覧の行数の上限");
+    let _ = writeln!(o);
     let (deprecated, other) =
         bundle
             .pages

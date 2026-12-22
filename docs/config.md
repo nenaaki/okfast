@@ -6,7 +6,7 @@ okfast の設定ファイルの説明です。`okfast config reference` で、�
 
 - OKF 0.3 には同義語の決まりがありません。frontmatter で必須なのは `type` だけで、type の値もほかのキーも自由です（仕様 §4.1）。そのため okfast は、同義語がどこにあるかを知りません。**同義語をどこからどう取り出すかは、バンドルごとにこのファイルで宣言します。**
 - 置き場所はバンドルの root の `okfast.toml` です（`--config <path>` でも渡せます）。ファイルがなければ言い換えはしません。
-- `okfast search`（読む範囲を返す検索）の設定（`[search.sections]`・`[search.recent]`・`[search.must_read]`・`[search.timeline]`）もこのファイルに書きます。行の日付をどこから取るかも、同じ理由でバンドルごとに宣言します
+- `okfast search`（読む範囲を返す検索）の設定（`[search.sections]`・`[search.recent]`・`[search.must_read]`・`[search.topic]`・`[search.timeline]`・`[search.outline]` など）もこのファイルに書きます。行の日付をどこから取るかも、同じ理由でバンドルごとに宣言します
 - 未知のキーや綴りの誤りはエラーになり、行と列が示されます。
 
 ## 手順（AI 向け）
@@ -16,7 +16,7 @@ okfast の設定ファイルの説明です。`okfast config reference` で、�
 3. `okfast -b <root> config check` を実行し、**設定の警告（`!` の行）がなくなるまで** 2 に戻る。終了コードは、設定の警告なしが 0、ありが 1、設定ファイルのエラーが 2
    - `?` の行は辞書の中身についての所見（同じ語が複数の行にある、長すぎる呼び名、リンク切れ）と、概念として読まない `.md`（`type` や frontmatter がない、frontmatter が YAML として読めない。OKF 0.3 §3.2）。意図どおりのこともあるので、設定では直さず利用者に伝える。終了コードには影響しない
 4. `okfast -b <root> aliases <語>` で、代表的な語が意図どおりに言い換えられるかを確かめる
-5. `okfast search` を使うなら、init が根拠つきで提案した `[search] topic_keys` と `[search.recent] date_sources` を確かめ（check がキーを持つページの数、日付の取れた行の数と例を出す）、必ず読む節の見出しの語・決まったページ、時系列の一覧の種類・変更の印（`[search.timeline]`）は利用者に確かめてから書く
+5. `okfast search` を使うなら、init が根拠つきで提案した `[search] topic_keys` と `[search.recent] date_sources` を確かめ（check がキーを持つページの数、日付の取れた行の数と例を出す）、必ず読む節の見出しの語・決まったページ、時系列の一覧の種類・変更の印（`[search.timeline]`）、ページの種類ごとの重み（`[search.topic]`）は利用者に確かめてから書く。主題のページの並びが思ったとおりでなければ `okfast search --explain` で内訳を見る
 
 ## 言い換えの約束
 
@@ -107,7 +107,7 @@ pages = { type = "Term", category = ["用語", "別名"] }  # キーどうしは
 
 以下の 4 つは `okfast search`（読む範囲を返す検索）だけが使います。
 
-**順位の付け方**: 行の点は BM25（行を 1 つの文書とし、語ごとの idf・行の中の出現回数・行の長さで決める。`[search.sections]` の `tf`・`k1`・`b`）。主題のページでは、ページの `topic_keys` の値か辞書の `boost` に当たった語の重さ（既定は idf。`topic_idf`）の割合（`share`、0〜1）を取り、行の点に `1 + share` を掛けます。全部の語に当たるページほど強く上がり、1 語だけ当たるページは少しだけ上がります。範囲の点は `[search.sections] score` で決め、点の高い順（同点なら日付の新しい順）に並べます。脚注の定義の行（`skip_footnotes`）と、リンクの行き先（`](...)` の中）は当たりに数えません（grep は数えます）。
+**順位の付け方**: 行の点は BM25（行を 1 つの文書とし、語ごとの idf・行の中の出現回数・行の長さで決める。`[search.sections]` の `tf`・`k1`・`b`）。主題のページでは、ページの `topic_keys` の値か辞書の `boost` に当たった語の重さ（既定は idf。`topic_idf`）の割合（`share`、0〜1）を取り、行の点に `1 + share` を掛けます。全部の語に当たるページほど強く上がり、1 語だけ当たるページは少しだけ上がります。主題のページは `share` に種類の重み（`[search.topic] weights`）を掛けた値の高い順に並べます（重みは並びにだけ効き、行の点には効かない）。範囲の点は `[search.sections] score` で決め、点の高い順（同点なら日付の新しい順）に並べます。脚注の定義の行（`skip_footnotes`）と、リンクの行き先（`](...)` の中）は当たりに数えません（grep は数えます）。
 
 ### `[search.sections]` — 節の切り方
 
@@ -155,7 +155,7 @@ pages = { type = "Term", category = ["用語", "別名"] }  # キーどうしは
 
 | キー | 既定値 | 意味 |
 |---|---|---|
-| `topics` | `2` | 見出しを探す主題のページの数。主題のページ（`topic_keys` の値か辞書の `boost` に語が当たったページ）を `share` の高い順（同じなら当たった行の多い順）に選ぶ。`[families]` を宣言していれば、家族で 1 つと数えて代表のページから取る |
+| `topics` | `2` | 見出しを探す主題のページの数。主題のページ（`topic_keys` の値か辞書の `boost` に語が当たったページ）を、`share` に種類の重み（`[search.topic] weights`）を掛けた値の高い順（同じなら当たった行の多い順）に選ぶ。`[families]` を宣言していれば、家族で 1 つと数えて代表のページから取る |
 | `headings` | `[]` | 見出しにこの語のどれかを含む節を出す（正規化して部分一致） |
 | `max_lines` | `60` | 出す節の行数の上限（超えたら先頭から） |
 | `pages` | `[]` | `{ path = "<glob>", top = 3 }` の並び。当たったページのうち path に当たるものから、点の高い範囲を `top` 件出す。`exclude` に当たるページでもよい（決定の一覧などを既定の検索から除いたまま使える）。`window` を足すと、節の長さによらず当たった行の前後 `window` 行で切り出す。`window = 0` なら当たった行だけを 1 件ずつ出す（1 行 1 件の決定の一覧など。隣り合う行もつながない）。省くと `[search.sections]` の切り方 |
@@ -166,6 +166,27 @@ pages = { type = "Term", category = ["用語", "別名"] }  # キーどうしは
 ```toml
 [search.must_read]
 open_issues = { type = "Contradiction", unresolved = { key = "resolved", value = false }, link_key = "affects" }
+```
+
+### `[search.topic]` — 主題のページの並び（ページの種類ごとの重み）
+
+会議の記録は題名に議題の語をそのまま含み、まとめのページ（論点・要件など）と同じ `share` になりやすく、当たった行の多さでまとめのページより上に来ることがあります。すると必ず読む範囲（`[search.must_read] topics`）がまとめのページから取られません。ページの種類ごとに、並べるときの `share` に重みを掛けて調整します。
+
+| キー | 既定値 | 意味 |
+|---|---|---|
+| `weights` | `[]` | `{ pages = { path = "<glob>", <frontmatter のキー> = "<値>" }, weight = <0 以上> }` の並び。`pages` の書き方は `[[aliases.table]]` と同じ（キー同士は AND、値の並びはどれか）。`weight` は 0 以上（1 で変えない。1 より大きくすれば上げる）。複数に当たるページは重みを掛け合わせる。`[]` なら今までと同じ |
+
+- 重みは主題のページの並び（JSON の `topics` の順と、それで決まる必ず読む範囲・`[search.outline]` の対象）にだけ効きます。行の点（BM25）と、出力の主題の度合い（`topic`）は変えません
+- 家族（`[families]`）は、家族のページの `share × weight` の最大値で並べます
+- 重みの効き方は `okfast search --explain` の「主題のページの内訳」で見られます（`order` が並べるのに使った値）
+- `okfast config check` は重みごとに当たるページの数を出します（0 なら警告）。`okfast config init` は type ごとのページの数を根拠として出します（どれを下げるかは利用者に確かめる）
+
+```toml
+[search.topic]
+weights = [
+  { pages = { type = "Meeting" }, weight = 0.5 },
+  { pages = { path = "references/**" }, weight = 0.7 },
+]
 ```
 
 ### `[search.derived]` — ほかのページから作ったページ
@@ -264,6 +285,21 @@ superseded = ["【結論・{date}に変更】"]
 2026-09-01｜notes/log.md:6｜-｜| 9/1 | 【結論・10/1に変更】色は青（→ [10/1](/meetings/1001.md)） |｜→ 2026-10-01 に変更（meetings/1001.md:12）→ 2026-11-20 に変更（notes/log.md:10）｜最新: notes/log.md:10（2026-11-20）「…」
 2026-08-01｜notes/log.md:5｜-｜| 8/1 | 【結論・8/20に変更】箱は白（→ [8/20](/meetings/0820.md)） |｜→ 2026-08-20 に変更（リンク切れ: meetings/0820.md）｜最新は不明（リンク先のページがない）
 ```
+
+### `[search.outline]` — 当たった節の見出しの一覧
+
+日付ごとの小さな節が何十も並ぶページ（経緯のページなど）では、問いの語がどの節にも少しずつ当たり、答えの節が範囲の上位にも新しい記録にも入らないことがあります。主題のページのうち当たった節の多いページについて、当たった節の見出しの一覧（目次）を出し、AI が見出し・日付を見て読む節を選べるようにします。範囲の本文は出しません。
+
+| キー | 既定値 | 意味 |
+|---|---|---|
+| `enabled` | `true` | 一覧を出すか（`okfast search --outline`・`--no-outline` で変えられる） |
+| `topics` | `1` | 対象の主題のページの数（並びの上から。`[families]` の家族は 1 つと数え、家族のどのページも対象にする） |
+| `min_sections` | `8` | 一覧を出す、当たった節の数の下限 |
+| `max` | `30` | 1 ページの一覧の行数の上限（`--outline-max N` で変えられる。0 なら出さない）。超えたら当たった語の数の多い節（同じなら当たった行の多い節、新しい節、前の節）から残し、ページの中の順に並べ直す |
+
+- 1 つの節を 1 行に、ページの中の順で出します。テキストは `開始行-終了行［日付｜§親の見出し > 見出し］ 語 g・行 h（返した範囲）`。日付は節の行の日付のうち最も新しいもの（`[search.recent] date_sources`）、`語` は当たった語の数、`行` は当たった行の数です
+- 返した範囲（必ず読む範囲を含む）と重なる節にも `（返した範囲）` の印を付けて出します（読み終えた節が分かるように）
+- JSON は `outline: [{rel, total, sections: [{heading, headings, from, to, date, groups, hits, returned}]}]`（`total` は当たった節の数）。範囲・順位は変わりません
 
 ## `[families]` — ページのまとまり（家族）
 
@@ -432,6 +468,7 @@ aliases: [WP, ウィジェットプロ]
 | 日付の取れた行がない（[search.recent]） | `date_sources` の取り出し元に、日付が書かれていない。check が示す内訳と、`config init` の提案を見る |
 | kinds・superseded に当たる行がない（[search.timeline]） | パターンが本文の書き方と違う。パターンは部分一致で、全角半角・空白を正規化しない。check が示す例の行を見る |
 | superseded の {date} の部分が日付として読めない行 | 印の中の日付に年がなく、ページに `generated.at` がない。年を書くか、`generated.at` を書く |
+| [search.topic] weights の … に当たるページがない | `pages` の path・キーの値が違う。type の値は大文字小文字まで一致させる |
 | must_read の path に当たるページがない | `[search.must_read] pages` の glob が違う。`index.md`・`log.md` は OKF の予約名でページにならない |
 | generated.at がないので年が分からず読めない | 表の 1 列目に年のない日付（`M-D`）があるページに `generated.at` がない。frontmatter に `generated: { by: ..., at: ... }` を書くか、表に年を書く |
 | キー … を持つページがない（topic_keys） | `[search] topic_keys` のキーを持つページがない。キーの名前を確かめる |

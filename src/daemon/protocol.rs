@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 /// 形式の版。変えたら上げる。
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 const MAGIC_REQ: &[u8; 4] = b"OKFQ";
 const MAGIC_RES: &[u8; 4] = b"OKFR";
 /// 1 フレームの上限（壊れた入力で大きなメモリを取らないため）。
@@ -281,6 +281,19 @@ impl Request {
                             Some(Order::Desc) => 1,
                             Some(Order::Asc) => 2,
                         });
+                        e.u8(u8::from(opts.explain));
+                        e.u8(match opts.outline {
+                            None => 0,
+                            Some(false) => 1,
+                            Some(true) => 2,
+                        });
+                        match opts.outline_max {
+                            None => e.u8(0),
+                            Some(n) => {
+                                e.u8(1);
+                                e.u32(u32::try_from(n).unwrap_or(u32::MAX));
+                            }
+                        }
                     }
                     Command::Eval { opts } => {
                         e.u8(5);
@@ -424,6 +437,16 @@ impl Request {
                                 0 => None,
                                 1 => Some(Order::Desc),
                                 _ => Some(Order::Asc),
+                            },
+                            explain: d.bool()?,
+                            outline: match d.u8()? {
+                                0 => None,
+                                1 => Some(false),
+                                _ => Some(true),
+                            },
+                            outline_max: match d.u8()? {
+                                0 => None,
+                                _ => Some(d.u32()? as usize),
                             },
                         },
                     },
@@ -606,6 +629,9 @@ mod tests {
                             timeline_depth: Some(Limit::Rows(1)),
                             timeline_from: Some(ChainFrom::Earliest),
                             timeline_order: Some(Order::Asc),
+                            explain: true,
+                            outline: Some(false),
+                            outline_max: Some(7),
                             ..SearchOptions::default()
                         },
                     }),

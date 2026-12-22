@@ -4,7 +4,7 @@
 
 use crate::dates::DateSource;
 use crate::error::{Error, Result};
-use crate::selector::{OneOrMany, SelectorSpec};
+use crate::selector::{OneOrMany, Selector, SelectorSpec};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -306,6 +306,71 @@ pub struct SearchConfig {
     /// ほかのページから作られたページ（決定の一覧など）。
     #[serde(default)]
     pub derived: DerivedConfig,
+    /// 主題のページの並び（ページの種類ごとの重み）。
+    #[serde(default)]
+    pub topic: TopicConfig,
+    /// 当たった節の多い主題のページの、節の見出しの一覧。
+    #[serde(default)]
+    pub outline: OutlineConfig,
+}
+
+/// 主題のページの並びの設定。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopicConfig {
+    /// ページの種類ごとに、主題のページを並べる値（`share`）に掛ける重み。複数に当たるページは掛け合わせる。
+    /// 並び（と、それで決まる必ず読む範囲）にだけ効き、行の点（BM25）は変えない。
+    #[serde(default)]
+    pub weights: Vec<TopicWeight>,
+}
+
+/// ページの種類と重み。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopicWeight {
+    /// 対象のページ（`{ path = "<glob>", <frontmatter のキー> = "<値>" }`。キー同士は AND）。
+    pub pages: SelectorSpec,
+    /// 重み（0 以上。1 で変えない）。
+    pub weight: f64,
+}
+
+/// 当たった節の多い主題のページの、節の見出しの一覧の設定。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutlineConfig {
+    /// 一覧を出すか（`okfast search --no-outline` で止められる）。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 対象の主題のページの数（並びの上から。家族は 1 つと数える）。
+    #[serde(default = "default_outline_topics")]
+    pub topics: usize,
+    /// 一覧を出す、当たった節の数の下限。
+    #[serde(default = "default_outline_min_sections")]
+    pub min_sections: usize,
+    /// 1 ページの一覧の行数の上限（`--outline-max N` で変えられる。0 なら出さない）。
+    #[serde(default = "default_outline_max")]
+    pub max: usize,
+}
+
+impl Default for OutlineConfig {
+    fn default() -> Self {
+        OutlineConfig {
+            enabled: true,
+            topics: default_outline_topics(),
+            min_sections: default_outline_min_sections(),
+            max: default_outline_max(),
+        }
+    }
+}
+
+fn default_outline_topics() -> usize {
+    1
+}
+fn default_outline_min_sections() -> usize {
+    8
+}
+fn default_outline_max() -> usize {
+    30
 }
 
 impl Default for SearchConfig {
@@ -321,6 +386,8 @@ impl Default for SearchConfig {
             timeline: TimelineConfig::default(),
             status: StatusConfig::default(),
             derived: DerivedConfig::default(),
+            topic: TopicConfig::default(),
+            outline: OutlineConfig::default(),
         }
     }
 }
@@ -872,6 +939,15 @@ impl Config {
                 "[drift] min_score は 0 から 1 まで（{}）",
                 c.drift.min_score
             )));
+        }
+        for w in &c.search.topic.weights {
+            if !(w.weight.is_finite() && w.weight >= 0.0) {
+                return Err(err(format!(
+                    "[search.topic] weights の weight は 0 以上（今 {}）",
+                    w.weight
+                )));
+            }
+            Selector::compile(&w.pages)?;
         }
         let sc = &c.search.sections;
         if !(sc.k1.is_finite() && sc.k1 >= 0.0) {

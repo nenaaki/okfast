@@ -299,6 +299,8 @@ pub fn evaluate(
         since: None,
         sort_date: false,
         paths: opt.paths,
+        explain: false,
+        outline: 0,
     };
     let qdict = (!opt.no_aliases).then_some(dict);
     let mut out = Vec::new();
