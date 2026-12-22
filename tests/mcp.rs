@@ -33,6 +33,8 @@ fn tools_match_cli_output() {
         r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search","arguments":{"terms":["Widget"],"path":["notes/**","glossary/**"],"json":true}}}"#,
         r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"search","arguments":{"terms":["Widget"],"body":2,"body_lines":6,"timeline":5}}}"#,
         r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"search","arguments":{"terms":["Widget"],"timeline":5,"timeline_chain":"all","timeline_depth":1,"timeline_from":"earliest","timeline_order":"asc","json":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"search","arguments":{"terms":["Widget"],"explain":true,"outline":false,"outline_max":3}}}"#,
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"search","arguments":{"terms":["Widget"],"explain":true,"outline_max":2,"json":true}}}"#,
     ];
     let mut child = okfast(&["mcp"], &cache)
         .stdin(Stdio::piped())
@@ -52,7 +54,7 @@ fn tools_match_cli_output() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(resp.len(), 9);
+    assert_eq!(resp.len(), 11);
     let text = |i: usize| {
         resp[i]["result"]["content"][0]["text"]
             .as_str()
@@ -111,6 +113,29 @@ fn tools_match_cli_output() {
             "earliest",
             "--timeline-order",
             "asc",
+            "--json"
+        ])
+    );
+    assert_eq!(
+        text(9),
+        cli(&[
+            "search",
+            "Widget",
+            "--explain",
+            "--no-outline",
+            "--outline-max",
+            "3"
+        ])
+    );
+    assert!(text(9).contains("## 主題のページの内訳"), "{}", text(9));
+    assert_eq!(
+        text(10),
+        cli(&[
+            "search",
+            "Widget",
+            "--explain",
+            "--outline-max",
+            "2",
             "--json"
         ])
     );

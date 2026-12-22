@@ -14,8 +14,11 @@
 //! - 順位は点の高い順（同点なら日付の新しい順）
 //! - 上位 `top` 件（1 ページ `per_page` 件まで）のあとに、日付の新しい範囲を `recent` 件足す。候補は上位の次の
 //!   `pool` 範囲（関連度のごく低い予定・出典の範囲を選ばないため）
-//! - 必ず読む範囲（`share` の高い主題のページの、見出しが設定の語に当たる節と、決まったページの上位）を
+//! - 主題のページは、`share` にページの種類の重み（`[search.topic] weights`）を掛けた値の高い順に並べる。
+//!   重みは並びにだけ効き、行の点は変えない
+//! - 必ず読む範囲（並びの上位の主題のページの、見出しが設定の語に当たる節と、決まったページの上位）を
 //!   先頭に出す
+//! - 当たった節の多い主題のページは、当たった節の見出しの一覧（[`OutlinePage`]）を返す
 
 use crate::aliases::Dictionary;
 use crate::bundle::{Bundle, Page};
@@ -28,7 +31,7 @@ use crate::markdown::{PathTarget, resolve_path};
 use crate::normalize::fold;
 use crate::search::{self, FileHits, LineHit, Options, Query};
 use crate::sections::heading_of;
-use crate::selector::{compile_glob, compile_globset};
+use crate::selector::{Selector, compile_glob, compile_globset};
 use crate::status::Status;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -52,6 +55,11 @@ pub struct RangeOptions<'o> {
     pub sort_date: bool,
     /// 空でなければ、この glob に当たるページだけを検索する（`exclude` に当たるページも含める）。
     pub paths: &'o [String],
+    /// 主題のページの並びの内訳（[`RangeResult::explain`]）を返す。
+    pub explain: bool,
+    /// 節の見出しの一覧（[`RangeResult::outline`]）の 1 ページの行数の上限（0 なら一覧を作らない）。
+    /// 対象のページの数と当たった節の数の下限は `[search.outline]`。
+    pub outline: usize,
 }
 
 /// 範囲の種類。
@@ -179,6 +187,10 @@ pub struct RangeResult<'a> {
     pub excluded: usize,
     /// 日付の取り出し元が設定されているか。
     pub dated: bool,
+    /// 主題のページの並びの内訳（[`RangeOptions::explain`] のときだけ）。
+    pub explain: Option<Explain<'a>>,
+    /// 当たった節の多い主題のページの、当たった節の見出しの一覧（並びの順）。
+    pub outline: Vec<OutlinePage<'a>>,
 }
 
 impl RangeResult<'_> {
@@ -199,6 +211,90 @@ pub struct Topic<'a> {
     pub family: Option<&'a str>,
 }
 
+/// 主題のページの並びの内訳（`okfast search --explain`）。
+#[derive(Debug, Clone)]
+pub struct Explain<'a> {
+    /// 語の重さの測り方。
+    pub topic_idf: TopicIdf,
+    /// 全部の語の重さの合計（`share` の分母）。
+    pub weight_sum: f64,
+    /// 主題のページ（[`RangeResult::topics`] と同じ順）。
+    pub topics: Vec<TopicExplain<'a>>,
+}
+
+/// 1 つの主題のページの内訳。
+#[derive(Debug, Clone)]
+pub struct TopicExplain<'a> {
+    /// ページの相対パス。
+    pub rel: &'a str,
+    /// 家族の代表のページ（[`Topic::family`] と同じ）。
+    pub family: Option<&'a str>,
+    /// 検索語ごとの重さと、どこで当たったか（語の順）。
+    pub terms: Vec<TermExplain>,
+    /// 当たった語の重さ ÷ 全部の語の重さ（`status` の倍率を掛ける前）。
+    pub raw: f64,
+    /// `status` の倍率（`[search.status] demote`。下げなければ 1）。
+    pub status: f64,
+    /// 主題の度合い（[`Topic::share`] と同じ。家族の代表のページは家族の最大値）。
+    pub share: f64,
+    /// ページの種類の重み（`[search.topic] weights` の掛け合わせ。なければ 1）。
+    pub weight: f64,
+    /// 並べるのに使った値（`share × weight`。家族の代表のページは家族の最大値）。
+    pub order: f64,
+    /// 当たった行の数（家族の合計）。`order` が同じなら多い順。
+    pub hits: usize,
+    /// 行の点（BM25）に掛けた倍率（`(1 + share) × status`）。
+    pub mult: f64,
+}
+
+/// 1 つの検索語の、主題の度合いへの効き。
+#[derive(Debug, Clone)]
+pub struct TermExplain {
+    /// 語の重さ（`topic_idf` で測ったもの）。
+    pub weight: f64,
+    /// 値に語が当たった `topic_keys` のキー（設定の順）。
+    pub keys: Vec<String>,
+    /// 辞書の boost でこのページ（か家族の代表のページ）が指されたか。
+    pub boost: bool,
+}
+
+impl TermExplain {
+    /// 主題の度合いに数えたか。
+    pub fn matched(&self) -> bool {
+        self.boost || !self.keys.is_empty()
+    }
+}
+
+/// 当たった節の見出しの一覧（1 ページ）。
+#[derive(Debug, Clone)]
+pub struct OutlinePage<'a> {
+    /// ページの相対パス。
+    pub rel: &'a str,
+    /// 当たった節の数（一覧に出さなかったものを含む）。
+    pub total: usize,
+    /// 当たった節（ページの中の順。上限を超えたら、当たった語の数の多い節から残す）。
+    pub sections: Vec<OutlineSection<'a>>,
+}
+
+/// 一覧の 1 つの節。
+#[derive(Debug, Clone)]
+pub struct OutlineSection<'a> {
+    /// 節の見出しの階層（いちばん上から。最初の見出しより前なら空）。
+    pub headings: Vec<&'a str>,
+    /// 節の最初の行（ファイル上、1 始まり）。
+    pub from: usize,
+    /// 節の最後の行（ファイル上、この行を含む）。
+    pub to: usize,
+    /// 節の日付（節の行の日付のうち最も新しいもの）。
+    pub date: Option<Date>,
+    /// 当たった語の数。
+    pub groups: usize,
+    /// 当たった行の数。
+    pub hits: usize,
+    /// 返した範囲（必ず読む範囲を含む）と重なるか。
+    pub returned: bool,
+}
+
 /// 1 ページの点を付けた当たり。
 struct PageHits<'a> {
     rel: &'a str,
@@ -206,6 +302,8 @@ struct PageHits<'a> {
     boosted: bool,
     /// 主題の度合い（0〜1）。
     share: f64,
+    /// 主題のページを並べる値（`share` × ページの種類の重み。家族の代表のページは家族の最大値）。
+    order: f64,
     hits: Vec<RangeHit<'a>>,
     /// 語ごとの点（hits と同じ順。語 i の点は `per_term[k][i]`、当たっていなければ 0）。
     per_term: Vec<Vec<f64>>,
@@ -337,6 +435,10 @@ pub fn search_ranges<'a>(
         fam.rep_of(rel)
             .filter(|r| !is_excluded(r) && bundle.page(r).is_some())
     };
+    // 家族の代表のページ（[`Topic::family`]）
+    let family_of = |rel: &'a str| -> Option<&'a str> {
+        rep_of(rel).or_else(|| fam.family_of(rel).filter(|r| *r == rel))
+    };
     // 辞書の boost で指されたページか（家族の代表のページが指されたら、付随するページも）
     let boosted_by = |boost: &[String], rel: &str| {
         boost
@@ -364,14 +466,36 @@ pub fn search_ranges<'a>(
             1.0
         }
     };
-    let shares: Vec<f64> = kept
+    // ページの種類の重み（[search.topic] weights）。当たったものを掛け合わせる。並びにだけ効く
+    let weights: Vec<(Selector, f64)> = cfg
+        .topic
+        .weights
         .iter()
-        .map(|(f, _, _)| share_of(f) * factor_of(f.page))
+        .map(|w| Ok((Selector::compile(&w.pages)?, w.weight)))
+        .collect::<Result<_>>()?;
+    let weight_of = |page: &Page| -> f64 {
+        weights
+            .iter()
+            .filter(|(s, _)| s.matches(&page.rel, page.frontmatter()))
+            .fold(1.0, |acc, (_, w)| acc * w)
+    };
+    let shares: Vec<(f64, f64)> = kept
+        .iter()
+        .map(|(f, _, _)| {
+            let s = share_of(f) * factor_of(f.page);
+            let w = if weights.is_empty() {
+                1.0
+            } else {
+                weight_of(f.page)
+            };
+            (s, s * w)
+        })
         .collect();
-    // 家族の主題の度合い（家族の最大値）と当たった行の数（家族の合計）。代表のページの rel ごと
-    let mut family: HashMap<&'a str, (f64, usize)> = HashMap::new();
+    // 家族の主題の度合い（家族の最大値）・当たった行の数（家族の合計）・並べる値（家族の最大値）。代表のページの
+    // rel ごと
+    let mut family: HashMap<&'a str, (f64, usize, f64)> = HashMap::new();
     if !fam.is_empty() {
-        for ((f, hs, ex), &s) in kept.iter().zip(&shares) {
+        for ((f, hs, ex), &(s, o)) in kept.iter().zip(&shares) {
             if *ex {
                 continue;
             }
@@ -379,13 +503,17 @@ pub fn search_ranges<'a>(
             let e = family.entry(key).or_default();
             e.0 = e.0.max(s);
             e.1 += hs.len();
+            e.2 = e.2.max(o);
         }
     }
-    let family_share = |rel: &str, own: f64| -> f64 {
+    // （主題の度合い, 並べる値）。家族の代表のページは家族の最大値
+    let family_share = |rel: &str, own: (f64, f64)| -> (f64, f64) {
         if rep_of(rel).is_some() {
             return own;
         }
-        family.get(rel).map_or(own, |e| e.0.max(own))
+        family
+            .get(rel)
+            .map_or(own, |e| (e.0.max(own.0), e.2.max(own.1)))
     };
 
     let (k1, b) = (cfg.sections.k1, cfg.sections.b);
@@ -398,7 +526,7 @@ pub fn search_ranges<'a>(
             let page = f.page;
             let ix = page.text_index();
             let first = page.body_line();
-            let share = if ex { own } else { family_share(f.rel, own) };
+            let (share, order) = if ex { own } else { family_share(f.rel, own) };
             let mult = (1.0 + share) * factor_of(page);
             let line_dates = (!sources.is_empty())
                 .then(|| dates::cached_line_dates(page, &sources, &cfg.recent.table_columns));
@@ -441,6 +569,7 @@ pub fn search_ranges<'a>(
                         .iter()
                         .any(|t| boosted_by(&t.expansion.boost, f.rel)),
                 share,
+                order,
                 hits,
                 per_term,
                 dates: line_dates,
@@ -472,20 +601,21 @@ pub fn search_ranges<'a>(
         .collect();
     // 当たりのない代表のページ（付随するページだけが当たった家族）
     let stubs: Vec<PageHits<'a>> = {
-        let mut v: Vec<(&'a str, f64)> = family
+        let mut v: Vec<(&'a str, f64, f64)> = family
             .iter()
             .filter(|&(rel, e)| e.0 > 0.0 && !pages.iter().any(|p| p.rel == *rel))
-            .map(|(&rel, e)| (rel, e.0))
+            .map(|(&rel, e)| (rel, e.0, e.2))
             .collect();
         v.sort_by(|a, b| a.0.cmp(b.0));
         v.into_iter()
-            .filter_map(|(rel, share)| {
+            .filter_map(|(rel, share, order)| {
                 let page = bundle.page(rel)?;
                 Some(PageHits {
                     rel: page.rel.as_str(),
                     page,
                     boosted: false,
                     share,
+                    order,
                     hits: Vec::new(),
                     per_term: Vec::new(),
                     dates: None,
@@ -494,11 +624,14 @@ pub fn search_ranges<'a>(
             })
             .collect()
     };
-    // 主題のページの並び: 家族の度合い → 家族の当たった行の数 → 代表のページ → 付随するページ（代表の下）
+    // 主題のページの並び: 家族の並べる値（度合い × 種類の重み）→ 家族の当たった行の数 → 代表のページ →
+    // 付随するページ（代表の下）
     let family_key = |p: &PageHits<'a>| -> (&'a str, f64, usize) {
         let key = rep_of(p.rel).unwrap_or(p.rel);
-        let (s, n) = family.get(key).copied().unwrap_or((p.share, p.hits.len()));
-        (key, s, n)
+        let (o, n) = family
+            .get(key)
+            .map_or((p.order, p.hits.len()), |e| (e.2, e.1));
+        (key, o, n)
     };
     let mut topics: Vec<&PageHits<'a>> = pages
         .iter()
@@ -512,6 +645,7 @@ pub fn search_ranges<'a>(
             .then(nb.cmp(&na))
             .then(ka.cmp(kb))
             .then((a.rel != ka).cmp(&(b.rel != kb)))
+            .then(b.order.total_cmp(&a.order))
             .then(b.share.total_cmp(&a.share))
             .then(b.hits.len().cmp(&a.hits.len()))
             .then(a.rel.cmp(b.rel))
@@ -558,6 +692,7 @@ pub fn search_ranges<'a>(
             page,
             boosted: false,
             share: 0.0,
+            order: 0.0,
             hits: Vec::new(),
             per_term: Vec::new(),
             dates: None,
@@ -680,6 +815,7 @@ pub fn search_ranges<'a>(
                 page,
                 boosted: false,
                 share: 0.0,
+                order: 0.0,
                 hits: Vec::new(),
                 per_term: Vec::new(),
                 dates: None,
@@ -934,6 +1070,7 @@ pub fn search_ranges<'a>(
                             page: prev,
                             boosted: false,
                             share: 0.0,
+                            order: 0.0,
                             hits: Vec::new(),
                             per_term: Vec::new(),
                             dates: None,
@@ -951,6 +1088,72 @@ pub fn search_ranges<'a>(
             }
         }
         ranges.splice(n_must..n_must, added);
+    }
+
+    // 主題のページの並びの内訳
+    let explain = if opt.explain {
+        let mut v = Vec::with_capacity(topics.len());
+        for p in &topics {
+            let masks = search::topic_key_terms(dict, q, p.page, &cfg.topic_keys, opt.short_max)?;
+            let terms: Vec<TermExplain> = (0..n_terms)
+                .map(|t| TermExplain {
+                    weight: topic_idf[t],
+                    keys: cfg
+                        .topic_keys
+                        .iter()
+                        .zip(&masks)
+                        .filter(|(_, m)| *m & (1 << t) != 0)
+                        .map(|(k, _)| k.clone())
+                        .collect(),
+                    boost: boosted_by(&q.terms[t].expansion.boost, p.rel),
+                })
+                .collect();
+            let got: f64 = terms.iter().filter(|t| t.matched()).map(|t| t.weight).sum();
+            let raw = if idf_sum > 0.0 { got / idf_sum } else { 0.0 };
+            let status = factor_of(p.page);
+            let (_, order, hits) = family_key(p);
+            v.push(TopicExplain {
+                rel: p.rel,
+                family: family_of(p.rel),
+                terms,
+                raw,
+                status,
+                share: p.share,
+                weight: if weights.is_empty() {
+                    1.0
+                } else {
+                    weight_of(p.page)
+                },
+                order,
+                hits,
+                mult: (1.0 + p.share) * status,
+            });
+        }
+        Some(Explain {
+            topic_idf: cfg.topic_idf,
+            weight_sum: idf_sum,
+            topics: v,
+        })
+    } else {
+        None
+    };
+
+    // 当たった節の多い主題のページの、当たった節の見出しの一覧
+    let mut outline = Vec::new();
+    if opt.outline > 0 && cfg.outline.topics > 0 {
+        let mut keys: Vec<&str> = Vec::new();
+        for p in &topics {
+            let key = rep_of(p.rel).unwrap_or(p.rel);
+            if !keys.contains(&key) {
+                if keys.len() >= cfg.outline.topics {
+                    break;
+                }
+                keys.push(key);
+            }
+            if let Some(o) = outline_of(p, &ranges, cfg.outline.min_sections, opt.outline) {
+                outline.push(o);
+            }
+        }
     }
 
     Ok(RangeResult {
@@ -973,12 +1176,93 @@ pub fn search_ranges<'a>(
             .map(|p| Topic {
                 rel: p.rel,
                 share: p.share,
-                family: rep_of(p.rel).or_else(|| fam.family_of(p.rel).filter(|r| *r == p.rel)),
+                family: family_of(p.rel),
             })
             .collect(),
         searched,
         excluded,
         dated: !sources.is_empty(),
+        explain,
+        outline,
+    })
+}
+
+/// 主題のページの、当たった節の見出しの一覧。当たった節が `min_sections` より少なければ `None`。
+fn outline_of<'a>(
+    p: &PageHits<'a>,
+    returned: &[Range<'a>],
+    min_sections: usize,
+    max: usize,
+) -> Option<OutlinePage<'a>> {
+    if p.hits.is_empty() {
+        return None;
+    }
+    let o = p.page.outline();
+    let first = p.page.body_line();
+    // 節ごとの（節の添え字, 当たった語, 当たった行の数）。当たりは行の順なので、節の順に並ぶ
+    let mut found: Vec<(usize, u64, usize)> = Vec::new();
+    for h in &p.hits {
+        let Some(si) = o.section_of(h.line - first) else {
+            continue;
+        };
+        match found.last_mut() {
+            Some(x) if x.0 == si => {
+                x.1 |= h.terms;
+                x.2 += 1;
+            }
+            _ => found.push((si, h.terms, 1)),
+        }
+    }
+    if found.is_empty() || found.len() < min_sections {
+        return None;
+    }
+    let total = found.len();
+    let mut sections: Vec<OutlineSection<'a>> = found
+        .into_iter()
+        .map(|(si, terms, hits)| {
+            let s = &o.sections[si];
+            let (from, to) = (first + s.start, first + s.end);
+            let headings = match s.heading {
+                Some(h) => {
+                    let mut v: Vec<&'a str> = o.ancestors(h).map(|x| x.text.as_str()).collect();
+                    v.reverse();
+                    v
+                }
+                None => Vec::new(),
+            };
+            OutlineSection {
+                headings,
+                from,
+                to,
+                date: p
+                    .dates
+                    .as_ref()
+                    .and_then(|d| d.get(s.start..=s.end))
+                    .and_then(|d| d.iter().flatten().max().copied()),
+                groups: terms.count_ones() as usize,
+                hits,
+                returned: returned
+                    .iter()
+                    .any(|r| r.rel == p.rel && r.from <= to && from <= r.to),
+            }
+        })
+        .collect();
+    if sections.len() > max {
+        // 当たった語の多い節 → 当たった行の多い節 → 新しい節 → 前の節 を残し、ページの中の順に戻す
+        sections.sort_by(|a, b| {
+            b.groups
+                .cmp(&a.groups)
+                .then(b.hits.cmp(&a.hits))
+                .then(b.date.cmp(&a.date))
+                .then(a.from.cmp(&b.from))
+        });
+        sections.truncate(max);
+        sections.sort_by_key(|s| s.from);
+    }
+    Some(OutlinePage {
+        rel: p.rel,
+        total,
+        sections,
     })
 }
 

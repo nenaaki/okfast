@@ -149,6 +149,12 @@ pub struct SearchOptions {
     pub timeline_from: Option<crate::config::ChainFrom>,
     /// 一覧の並び（`None` は設定の `order`）。
     pub timeline_order: Option<crate::config::Order>,
+    /// 主題のページの並びの内訳を出す。
+    pub explain: bool,
+    /// 当たった節の多い主題のページの、節の見出しの一覧を出すか（`None` は設定の `[search.outline] enabled`）。
+    pub outline: Option<bool>,
+    /// 節の見出しの一覧の 1 ページの行数の上限（`None` は設定の `[search.outline] max`。0 は出さない）。
+    pub outline_max: Option<usize>,
 }
 
 impl SearchOptions {
@@ -179,6 +185,9 @@ impl Default for SearchOptions {
             timeline_depth: None,
             timeline_from: None,
             timeline_order: None,
+            explain: false,
+            outline: None,
+            outline_max: None,
         }
     }
 }
@@ -830,6 +839,12 @@ fn search_ranges(
         since,
         sort_date: o.sort_date,
         paths: &o.paths,
+        explain: o.explain,
+        outline: if o.outline.unwrap_or(cfg.outline.enabled) {
+            o.outline_max.unwrap_or(cfg.outline.max)
+        } else {
+            0
+        },
     };
     let fam = Families::new(cx.bundle, &cx.config.families);
     let r = ranges::search_ranges(cx.bundle, dict, &q, cfg, &fam, &opt)?;
@@ -1019,6 +1034,10 @@ fn search_ranges(
             print_timeline_entry(e, out);
         }
     }
+    print_outline(&r.outline, out);
+    if let Some(x) = &r.explain {
+        print_explain(x, &q, &cfg.topic_keys, out);
+    }
     if !r.rest.is_empty() {
         const LIST: usize = 20;
         let items: Vec<String> = r
@@ -1052,6 +1071,131 @@ fn search_ranges(
         );
     }
     Ok(code)
+}
+
+/// 節の見出しの一覧: ページごとに `### パス（当たった節 N）` と、節ごとに
+/// `  開始行-終了行［日付｜§見出し > 見出し］語 g・行 h（返した範囲）`。
+fn print_outline(pages: &[ranges::OutlinePage<'_>], out: &mut impl Write) {
+    if pages.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "## 節の見出しの一覧（当たった節の多い主題のページ。答えの節が範囲になければ、見出し・日付を見て Read で読む）"
+    );
+    for pg in pages {
+        let shown = if pg.sections.len() < pg.total {
+            format!("。当たった語の多い {} 節", pg.sections.len())
+        } else {
+            String::new()
+        };
+        let _ = writeln!(out, "### {}（当たった節 {}{shown}）", pg.rel, pg.total);
+        for x in &pg.sections {
+            let mut notes = Vec::new();
+            if let Some(d) = x.date {
+                notes.push(dates::format(d));
+            }
+            if !x.headings.is_empty() {
+                notes.push(format!("§{}", x.headings.join(" > ")));
+            }
+            let notes = if notes.is_empty() {
+                String::new()
+            } else {
+                format!("［{}］", notes.join("｜"))
+            };
+            let returned = if x.returned {
+                "（返した範囲）"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "  {}-{}{notes} 語 {}・行 {}{returned}",
+                x.from, x.to, x.groups, x.hits
+            );
+        }
+    }
+}
+
+/// 小数を 3 桁に丸めて出す。
+fn num3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
+/// 主題のページの並びの内訳: 1 ページ 2 行（並べる値の掛け算と、度合いの語ごとの内訳）。上位 10 件まで。
+fn print_explain(x: &ranges::Explain<'_>, q: &Query, keys: &[String], out: &mut impl Write) {
+    const LIST: usize = 10;
+    let idf = match x.topic_idf {
+        crate::config::TopicIdf::Lines => "lines",
+        crate::config::TopicIdf::Pages => "pages",
+    };
+    let _ = writeln!(
+        out,
+        "## 主題のページの内訳（並べる値 ＝ 度合い × 種類の重み。度合い ＝ 当たった語の重さ ÷ 全部の語の重さ {} × status。語の重さは topic_idf = {idf}、キーは topic_keys = {}）",
+        num3(x.weight_sum),
+        keys.join("・")
+    );
+    if x.topics.is_empty() {
+        let _ = writeln!(out, "  （主題のページはない）");
+        return;
+    }
+    for (i, t) in x.topics.iter().take(LIST).enumerate() {
+        let mut head = format!("{}. {}", i + 1, t.rel);
+        if let Some(f) = t.family.filter(|f| *f != t.rel) {
+            head.push_str(&format!("（家族: {f}）"));
+        }
+        let family_max = (t.share - t.raw * t.status).abs() > 1e-9;
+        let _ = writeln!(
+            out,
+            "{head}｜並べる値 {} ＝ 度合い {}{} × 重み {}{}｜当たった行 {}｜行の点 ×{}",
+            num3(t.order),
+            num3(t.share),
+            if family_max {
+                "（家族の最大値）"
+            } else {
+                ""
+            },
+            num3(t.weight),
+            if (t.order - t.share * t.weight).abs() > 1e-9 {
+                "（並べる値は家族の最大値）"
+            } else {
+                ""
+            },
+            t.hits,
+            num3(t.mult)
+        );
+        let terms: Vec<String> = q
+            .terms
+            .iter()
+            .zip(&t.terms)
+            .map(|(qt, e)| {
+                let mut via: Vec<&str> = e.keys.iter().map(String::as_str).collect();
+                if e.boost {
+                    via.push("辞書の boost");
+                }
+                let via = if via.is_empty() {
+                    "当たらない".to_string()
+                } else {
+                    via.join("・")
+                };
+                format!("「{}」{} ← {via}", qt.label, num3(e.weight))
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "   度合い {} × status {}：{}",
+            num3(t.raw),
+            num3(t.status),
+            terms.join("｜")
+        );
+    }
+    if x.topics.len() > LIST {
+        let _ = writeln!(
+            out,
+            "  （ほか {} ページ。--json で全部）",
+            x.topics.len() - LIST
+        );
+    }
 }
 
 /// 範囲の本文を返すか。
@@ -1485,6 +1629,53 @@ fn print_ranges_json(
         ranges: Vec<JRange<'a>>,
         rest: Vec<JRest<'a>>,
         timeline: Vec<JEntry<'a>>,
+        outline: Vec<JOutline<'a>>,
+        explain: Option<JExplain<'a>>,
+    }
+    #[derive(Serialize)]
+    struct JOutline<'a> {
+        rel: &'a str,
+        total: usize,
+        sections: Vec<JOutlineSection<'a>>,
+    }
+    #[derive(Serialize)]
+    struct JOutlineSection<'a> {
+        heading: Option<&'a str>,
+        headings: &'a [&'a str],
+        from: usize,
+        to: usize,
+        date: Option<String>,
+        groups: usize,
+        hits: usize,
+        returned: bool,
+    }
+    #[derive(Serialize)]
+    struct JExplain<'a> {
+        topic_idf: &'static str,
+        weight_sum: f64,
+        topics: Vec<JTopicExplain<'a>>,
+    }
+    #[derive(Serialize)]
+    struct JTopicExplain<'a> {
+        rank: usize,
+        rel: &'a str,
+        family: Option<&'a str>,
+        terms: Vec<JTermExplain<'a>>,
+        raw: f64,
+        status: f64,
+        share: f64,
+        weight: f64,
+        order: f64,
+        hits: usize,
+        mult: f64,
+    }
+    #[derive(Serialize)]
+    struct JTermExplain<'a> {
+        term: &'a str,
+        weight: f64,
+        matched: bool,
+        keys: &'a [String],
+        boost: bool,
     }
     #[derive(Serialize)]
     struct JEntry<'a> {
@@ -1815,6 +2006,64 @@ fn print_ranges_json(
                 text: clip(e.text, GrepOptions::MAX_COLUMNS),
             })
             .collect(),
+        outline: r
+            .outline
+            .iter()
+            .map(|pg| JOutline {
+                rel: pg.rel,
+                total: pg.total,
+                sections: pg
+                    .sections
+                    .iter()
+                    .map(|x| JOutlineSection {
+                        heading: x.headings.last().copied(),
+                        headings: &x.headings,
+                        from: x.from,
+                        to: x.to,
+                        date: x.date.map(dates::format),
+                        groups: x.groups,
+                        hits: x.hits,
+                        returned: x.returned,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        explain: r.explain.as_ref().map(|x| JExplain {
+            topic_idf: match x.topic_idf {
+                crate::config::TopicIdf::Lines => "lines",
+                crate::config::TopicIdf::Pages => "pages",
+            },
+            weight_sum: round(x.weight_sum),
+            topics: x
+                .topics
+                .iter()
+                .enumerate()
+                .map(|(i, t)| JTopicExplain {
+                    rank: i + 1,
+                    rel: t.rel,
+                    family: t.family,
+                    terms: q
+                        .terms
+                        .iter()
+                        .zip(&t.terms)
+                        .map(|(qt, e)| JTermExplain {
+                            term: &qt.label,
+                            weight: round(e.weight),
+                            matched: e.matched(),
+                            keys: &e.keys,
+                            boost: e.boost,
+                        })
+                        .collect(),
+                    raw: round(t.raw),
+                    status: round(t.status),
+                    share: round(t.share),
+                    weight: round(t.weight),
+                    order: round(t.order),
+                    hits: t.hits,
+                    mult: round(t.mult),
+                })
+                .collect(),
+        }),
     };
     let _ = serde_json::to_writer(&mut *out, &v);
     let _ = writeln!(out);

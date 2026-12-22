@@ -583,6 +583,30 @@ pub fn search<'a>(
 }
 
 /// `topic_keys` の値に当たった語（`title` は `title_terms` を使う）。
+/// ページの `topic_keys` のキーごとに、値（`title` は題名）に当たった語（ビット i が語 i。`keys` と同じ順）。
+///
+/// 主題のページの内訳（`okfast search --explain`）用。検索と同じ照合（条件付きの呼び名を含む）で調べる。
+pub fn topic_key_terms(
+    dict: &Dictionary,
+    q: &Query,
+    page: &Page,
+    keys: &[String],
+    short_max: usize,
+) -> Result<Vec<u64>> {
+    let when = dict
+        .whens()
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.matches(&page.rel, page.frontmatter()))
+        .fold(0u64, |m, (i, _)| m | (1 << i));
+    let m = Matcher::build(q, when, short_max)?;
+    let title = m.text_mask(&page.title());
+    Ok(keys
+        .iter()
+        .map(|k| topic_terms(&m, page, title, std::slice::from_ref(k)))
+        .collect())
+}
+
 fn topic_terms(m: &Matcher, page: &Page, title_terms: u64, keys: &[String]) -> u64 {
     keys.iter().fold(0, |acc, k| {
         if k == "title" {

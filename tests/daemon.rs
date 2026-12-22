@@ -163,6 +163,8 @@ fn daemon_matches_local_and_sees_changes() {
         &["search", "--json", "--all", "-n", "1", "Widget"],
         &["search", "存在しない語"],
         &["search", "--body", "2", "--body-lines", "6", "Widget Pro"],
+        &["search", "--explain", "--outline-max", "3", "Widget"],
+        &["search", "--json", "--explain", "--no-outline", "Widget"],
         &[
             "search",
             "--timeline-chain",

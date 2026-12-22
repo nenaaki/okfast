@@ -133,6 +133,18 @@ enum Command {
         /// 時系列の一覧の並び: desc（新しい順）か asc（古い順）。
         #[arg(long, value_name = "desc|asc")]
         timeline_order: Option<okfast::config::Order>,
+        /// 当たった節の多い主題のページで、当たった節の見出しの一覧を出す（設定の [search.outline] enabled より優先）。
+        #[arg(long, overrides_with = "no_outline")]
+        outline: bool,
+        /// 節の見出しの一覧を出さない。
+        #[arg(long, overrides_with = "outline")]
+        no_outline: bool,
+        /// 節の見出しの一覧の 1 ページの行数の上限（省略時は設定の [search.outline] max。0 は出さない）。
+        #[arg(long, value_name = "N")]
+        outline_max: Option<usize>,
+        /// 主題のページの並びの内訳（語ごとの重さ・どのキーで当たったか・status の倍率・種類の重み・家族）を出す。
+        #[arg(long)]
+        explain: bool,
     },
     /// 正解のファイルで、検索だけの評価を流す。各問いを search と同じ条件で流し、上位 k 件の範囲に正解の行が
     /// 入った数・読む行の数・主題のページの 1 位と上位 2 件が正解のページだった回数を数える（書式は docs/eval.md）。
@@ -446,6 +458,10 @@ fn run(cli: Cli) -> okfast::Result<ExitCode> {
             timeline_depth,
             timeline_from,
             timeline_order,
+            outline,
+            no_outline,
+            outline_max,
+            explain,
         } => command::Command::Search {
             terms: terms.clone(),
             opts: command::SearchOptions {
@@ -465,6 +481,15 @@ fn run(cli: Cli) -> okfast::Result<ExitCode> {
                 timeline_depth: *timeline_depth,
                 timeline_from: *timeline_from,
                 timeline_order: *timeline_order,
+                explain: *explain,
+                outline: if *outline {
+                    Some(true)
+                } else if *no_outline {
+                    Some(false)
+                } else {
+                    None
+                },
+                outline_max: *outline_max,
             },
         },
         Command::Grep {

@@ -158,6 +158,9 @@ fn tools(root: &str) -> Value {
                     "timeline_depth": {"type": ["integer", "string"], "description": "変更のつながり 1 つから出す行数。数か \"all\"（既定は設定の chain_depth、ふつう all）。「今どうなっている？」には 1（最新の結論だけ。前の行は ← 前 の印で分かる）、「〜って決まってたよね？」「いつ・どう変わった？」には all"},
                     "timeline_from": {"type": "string", "enum": ["latest", "earliest"], "description": "変更のつながりの行をどちらの端から取るか（既定は latest＝最新の結論から）。最初にどう決まったかを聞かれたら earliest"},
                     "timeline_order": {"type": "string", "enum": ["desc", "asc"], "description": "時系列の一覧の並び（既定は desc＝新しい順）。経緯を時間の順に説明するときは asc"},
+                    "outline": {"type": "boolean", "description": "当たった節の多い主題のページ（日付ごとの節が並ぶ経緯のページなど）で、当たった節の見出しの一覧を出すか（既定は設定の [search.outline] enabled、ふつう true）。答えの節が範囲に入らなかったら、一覧の見出し・日付を見て Read で読む"},
+                    "outline_max": {"type": "integer", "minimum": 0, "description": "節の見出しの一覧の 1 ページの行数の上限（既定は設定の [search.outline] max、ふつう 30。0 は出さない）"},
+                    "explain": {"type": "boolean", "description": "主題のページの並びの内訳（語ごとの重さ・どのキーで当たったか・status の倍率・種類の重み・家族）を出す。設定を直すとき用で、問いに答えるときは要らない"},
                     "no_aliases": {"type": "boolean", "description": "辞書で言い換えない"}
                 },
                 "required": ["terms"]
@@ -370,6 +373,13 @@ fn search_options(args: &Value) -> Result<SearchOptions, (i64, String)> {
         timeline_depth: limit("timeline_depth")?,
         timeline_from,
         timeline_order,
+        explain: flag("explain"),
+        outline: match args.get("outline") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err((-32602, "outline は真偽値".into())),
+        },
+        outline_max: num("outline_max")?,
         paths: paths(args)?,
     })
 }

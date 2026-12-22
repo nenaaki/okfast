@@ -712,6 +712,8 @@ fn check_search_ranges(bundle: &Bundle, config: &Config, report: &mut Report) ->
 
     check_status(bundle, config, report);
     check_derived(bundle, config, report)?;
+    check_topic(bundle, config, report)?;
+    check_outline(config, report);
 
     if !must.headings.is_empty() || !must.pages.is_empty() || must.open_issues.is_some() {
         let mut s = SectionBuilder::new("[search.must_read]");
@@ -973,6 +975,65 @@ fn check_search_ranges(bundle: &Bundle, config: &Config, report: &mut Report) ->
 }
 
 /// `[drift]`（既定から変えたときだけ）。
+/// `[search.topic] weights`: 重みごとに当たるページの数。
+fn check_topic(bundle: &Bundle, config: &Config, report: &mut Report) -> Result<()> {
+    let ws = &config.search.topic.weights;
+    if ws.is_empty() {
+        return Ok(());
+    }
+    let mut s = SectionBuilder::new("[search.topic] weights");
+    for w in ws {
+        let sel = crate::selector::Selector::compile(&w.pages)?;
+        let n = bundle
+            .pages
+            .iter()
+            .filter(|p| sel.matches(&p.rel, p.frontmatter()))
+            .count();
+        if n == 0 {
+            s.warn(format!(
+                "{}（weight = {}）に当たるページがない",
+                sel.description(),
+                w.weight
+            ));
+        } else {
+            s.info(format!(
+                "{}（weight = {}）: {n} ページ",
+                sel.description(),
+                w.weight
+            ));
+        }
+    }
+    s.info("重みは主題のページの並び（と必ず読む範囲）にだけ効き、行の点は変えない。効き方は okfast search --explain で見る");
+    report.sections.push(s.0);
+    Ok(())
+}
+
+/// `[search.outline]`: 既定から変えたときだけ、一覧を出すかと、節の日付が取れるか。
+fn check_outline(config: &Config, report: &mut Report) {
+    let o = &config.search.outline;
+    let d = crate::config::OutlineConfig::default();
+    if (o.enabled, o.topics, o.min_sections, o.max) == (d.enabled, d.topics, d.min_sections, d.max)
+    {
+        return;
+    }
+    let mut s = SectionBuilder::new(format!(
+        "[search.outline] enabled = {}・topics = {}・min_sections = {}・max = {}",
+        o.enabled, o.topics, o.min_sections, o.max
+    ));
+    if !o.enabled || o.topics == 0 || o.max == 0 {
+        s.info("節の見出しの一覧は出さない（okfast search --outline・--outline-max で出せる）");
+    } else {
+        s.info(format!(
+            "主題のページの上位 {} 件のうち、当たった節が {} 以上のページで、{} 行まで出す",
+            o.topics, o.min_sections, o.max
+        ));
+        if config.search.recent.date_sources.is_empty() {
+            s.info("[search.recent] date_sources がないので、一覧に節の日付は付かない");
+        }
+    }
+    report.sections.push(s.0);
+}
+
 /// `[search.derived]`: 宣言に当たるページと、元のページへのリンクのある表の行の数。
 fn check_derived(bundle: &Bundle, config: &Config, report: &mut Report) -> Result<()> {
     let d = &config.search.derived;
